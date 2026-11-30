@@ -39,7 +39,8 @@ def shell(title, content, notice='', *, active='', workspace=False, workspace_ur
         title=escape(title),
         document_title='Integrity Desk' if workspace else f'{escape(title)} · Integrity Desk',
         navigation=navigation,
-        scripts='<script defer src="/assets/workspace.js"></script>' if workspace else '',
+        scripts=(f'<script defer src="/assets/workspace.js?v={(STATIC / "workspace.js").stat().st_mtime_ns}"></script>'
+                 if workspace else ''),
         tools=_asset('desk_project_tools.html') if workspace else '',
         notice=('<div id="message" role="status" aria-live="polite" hidden></div>' if workspace else
                 f'<div id="message" class="error" role="alert">{escape(notice)}</div>' if notice else ''),

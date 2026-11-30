@@ -1,5 +1,7 @@
 """Component-aware, revisioned batch evaluation using explicit source records."""
 from evaluator.inspection_time import elapsed_days
+from evaluator.history_coverage import (SOURCE_ROW_BASIS, confirmed as history_confirmed,
+                                        coverage as history_coverage, source_row_pair)
 from collections import Counter,defaultdict
 from datetime import date
 from decimal import Decimal,InvalidOperation
@@ -12,20 +14,23 @@ from copy import deepcopy
 from evaluator.storage.database import connection
 from evaluator.workflow import _LOCK
 from evaluator.engineering.records import import_records,identity
-from evaluator.engineering.batch_rules import outputs,convert,VERSION
+from evaluator.engineering.batch_rules import outputs, convert, VERSION
 from evaluator.engineering.draft import evaluate as pressure_thickness
 
 ADAPTER_VERSION='records-10'
 NUMERIC_OVERRIDES={'required_thickness_mm','adopted_rate_mm_year','structural_minimum_mm','allowance_mm','interval_fraction','interval_cap_years','selected_interval_years','forecast_years','forecast_factor','year_days','F_class','E_weld','T_temp','E_quality','W_reduction','Y_coefficient','F_design','E_joint'}
-PROFILE_FIELDS={'material','P_psi','temperature_F','S_allow_psi','SMYS_psi','D_outside_in','D_inside_in','nominal_thickness_mm','schedule','nps'}
+PROFILE_FIELDS={'material','P_psi','temperature_F','S_allow_psi','SMYS_psi','D_outside_in','D_inside_in','L_inside_crown_mm','nominal_thickness_mm','schedule','nps'}
 PROFILE_TEXT={'component','geometry','code_family','code_edition','segment','product_form','material_thickness_mm','material_condition_reference'}
-NUMERIC_OVERRIDES.update({'P_psi','temperature_F','S_allow_psi','SMYS_psi','D_outside_in','D_inside_in','nominal_thickness_mm'})
+MATERIAL_CONTEXT = {'material', 'temperature_F', 'code_family', 'code_edition', 'geometry',
+                    'product_form', 'material_thickness_mm', 'material_condition_reference'}
+TEMPERATURE_FACTOR_CONTEXT = {'temperature_F', 'code_family', 'code_edition'}
+NUMERIC_OVERRIDES.update({'L_inside_crown_mm','P_psi','temperature_F','S_allow_psi','SMYS_psi','D_outside_in','D_inside_in','nominal_thickness_mm'})
 TEXT_OVERRIDES={'profile_id','rule','code_edition','material','geometry','code_family','segment','schedule','nps','reviewed','reconcile_conflict','review_note','dimension_reference','component','material_reference','source_config_reference','allow_increase','product_form'}
 TEXT_OVERRIDES.update({'code_evidence','code_owner_confirmed'})
 TEXT_OVERRIDES.update({'code_asset_type', 'gas_basic_class', 'pipe_method'})
-TEXT_OVERRIDES.add('api570_ut_class')
+TEXT_OVERRIDES.update({'api570_ut_class', 'structural_class', 'structural_temperature', 'structural_applicability_reference'})
 TEXT_OVERRIDES.add('fitting_life_reference')
-TEXT_OVERRIDES.add('inspection_code_reference')
+TEXT_OVERRIDES.update({'inspection_code_reference','assumed_rate_reference','adopted_rate_reference'})
 NUMERIC_OVERRIDES.add('material_thickness_mm')
 TEXT_OVERRIDES.add('material_condition_reference')
 NUMERIC_OVERRIDES.update({'fitting_pressure_psi','fitting_minimum_mm','fitting_interval_years','bend_radius_in'})
@@ -130,7 +135,8 @@ class BatchService:
                 for current in pair.get('current_candidates',[]):rows.append(dict(pair=pair,current=current,previous=None))
                 if not pair.get('current_candidates'):
                     for old in pair.get('previous_candidates',[]):rows.append(dict(pair=pair,current=None,previous=old))
-            else:rows.append(dict(pair=pair,current=pair['current'],previous=pair['previous']))
+            else:rows.append(dict(pair=pair,current=pair['current'],previous=pair['previous'],
+                                  source_row_history=source_row_pair(comp, pair)))
         return rows
 
     def _nominal(self,reading):
@@ -194,6 +200,8 @@ class BatchService:
             remaining_profiles=[p for p in candidates if p['id'] not in used]
             if len(remaining)==len(remaining_profiles)==1 and used:
                 assigned[remaining[0]['current']['observation_id']]=(remaining_profiles[0],'Remaining distinct branch/side proposal after unique source-size assignment')
+        from evaluator.importing.ut_defaults import UTTableIndex, literal_material
+        ut_tables = {}
         for item in measurements:
             current=item['current'];profile=None;basis='';candidates=[]
             if current:
@@ -205,8 +213,14 @@ class BatchService:
                     if profile is None:raise ValueError('Manual assignment must use a record from the selected source scenario')
                     basis='Manual component record assignment'
             detected = self.flow.match_identity(current)['component'] if current else 'unknown'
+            grade = None
+            if current and config.get('selected_ut_only'):
+                key = current['source_id'], current['sheet_name']
+                if key not in ut_tables:
+                    ut_tables[key] = UTTableIndex(self.service.imported_sheet(*key) or {})
+                grade = literal_material(ut_tables[key], current['cell'])
             item.update(profile=profile,assignment_basis=basis,candidates=candidates,nominal_size=self._nominal(current),
-                        detected_geometry=detected)
+                        detected_geometry=detected, ut_literal_material=grade)
         if config.get('workspace_review') and comp.get('baseline_per_location'):
             source_id, sheet_name, _ = comp['current_selection']
             history = defaultdict(list)
@@ -281,6 +295,24 @@ class BatchService:
                 raise ValueError('Location is unavailable in this comparison.')
             proposal = deepcopy(proposal)
             overrides = proposal.setdefault('row_overrides', {}).setdefault(oid, {})
+            values = dict(values)
+            if values.get('temperature_F') == 'ambient':
+                values['temperature_F'] = None
+            from evaluator.engineering.reference_rules import GAS_BASIC_CLASS_F
+            if values.get('gas_basic_class') in GAS_BASIC_CLASS_F:
+                values.setdefault('F_class', None)
+            inherited = config.get('group_overrides', {}).get(self._group(item['profile']), {})
+            profile = item['profile'] or {}
+            changed_context = set()
+            for key in MATERIAL_CONTEXT & values.keys():
+                source = profile.get(key) if key in PROFILE_TEXT else _value(profile, key)
+                if values[key] != overrides.get(key, inherited.get(key, source)):
+                    changed_context.add(key)
+            if changed_context:
+                for key in ('S_allow_psi', 'SMYS_psi'):
+                    values.setdefault(key, None)
+            if changed_context & TEMPERATURE_FACTOR_CONTEXT:
+                values.setdefault('T_temp', None)
             overrides.update(values)
             item = dict(item)
             for key in ('current', 'previous'):
@@ -300,10 +332,13 @@ class BatchService:
     def apply_overrides(self,comparison_id,expected_revision,group_ids,row_ids,values,profile_sheet=None,per_row_values=None, *, assign_code=False):
         clean={k:str(v).strip() for k,v in values.items() if v not in ('',None) or (k=='code_edition' and v=='')}
         per_row_values={oid:{k:str(v).strip() for k,v in row_values.items() if v not in ('',None) or k.startswith('qualification_')} for oid,row_values in (per_row_values or {}).items()}
+        for changes in (clean, *per_row_values.values()):
+            if changes.get('temperature_F') == 'ambient':
+                changes['temperature_F'] = None
         allowed=NUMERIC_OVERRIDES|TEXT_OVERRIDES
         if (not clean and not per_row_values) or not set(clean)<=allowed or any(not set(row_values)<=allowed for row_values in per_row_values.values()):raise ValueError('Select valid grouped input changes')
         for k,v in {**clean,**{k:v for row_values in per_row_values.values() for k,v in row_values.items()}}.items():
-            if k in NUMERIC_OVERRIDES and _num(v) is None:raise ValueError(k+' must be finite and nonnegative')
+            if k in NUMERIC_OVERRIDES and not (k == 'temperature_F' and v is None) and _num(v) is None:raise ValueError(k+' must be finite and nonnegative')
         if clean.get('nps') and clean.get('schedule') == 'Unspecified' and 'nominal_thickness_mm' not in clean:
             clean.update(nominal_thickness_mm=None, dimension_reference='')
         elif clean.get('schedule') == 'Custom':
@@ -312,6 +347,14 @@ class BatchService:
             if key in clean and clean[key] not in {'yes','no'}:raise ValueError('Invalid review decision')
         if any('code_owner_confirmed' in values and values['code_owner_confirmed'] not in {'yes','no'} for values in [clean,*per_row_values.values()]):raise ValueError('Invalid code applicability confirmation')
         from evaluator.engineering.reference_rules import GAS_BASIC_CLASS_F
+        from evaluator.engineering.structural_reference import CLASSES
+        for changes in (clean, *per_row_values.values()):
+            if 'api570_ut_class' in changes and changes['api570_ut_class'] not in {'1','2','3','4','unassigned','conservative'}:
+                raise ValueError('Choose a valid API 570 UT service class.')
+            if 'structural_class' in changes and changes['structural_class'] not in CLASSES:
+                raise ValueError('Choose a listed RP 574 pressure class.')
+            if 'structural_temperature' in changes and changes['structural_temperature'] not in {'400', '750', 'exact'}:
+                raise ValueError('Choose a listed RP 574 carbon steel example temperature.')
         for changes in (clean, *per_row_values.values()):
             if changes.get('gas_basic_class') in GAS_BASIC_CLASS_F and 'F_class' not in changes:
                 changes['F_class'] = None
@@ -333,13 +376,16 @@ class BatchService:
                 config.setdefault('row_overrides',{}).setdefault(identifier,{}).update(row_values)
             # Compare with the previous effective context, not just the original
             # source record: earlier lookup/manual overrides must also expire.
-            context_keys=('material','temperature_F','code_family','code_edition','geometry','product_form','material_thickness_mm','material_condition_reference')
             for row in preview['rows']:
                 oid=row['current_id']
                 if not oid or not (oid in row_ids or oid in per_row_values or row['group_id'] in group_ids):continue
                 row_clean={**clean,**per_row_values.get(oid,{})}
                 profile=row['profile'] or {}
                 entry=config.setdefault('row_overrides',{}).setdefault(oid,{})
+                prior_rate = original_row_overrides.get(oid, {}).get('adopted_rate_mm_year')
+                if ('adopted_rate_mm_year' in row_clean and 'adopted_rate_reference' not in row_clean
+                        and _num(row_clean['adopted_rate_mm_year']) != _num(prior_rate)):
+                    entry['adopted_rate_reference'] = None
                 def previous(key):
                     if key == 'code_asset_type':
                         return profile.get(key)
@@ -354,12 +400,19 @@ class BatchService:
                     if 'rule' not in row_clean:
                         entry['rule'] = None
                     entry['reviewed'] = 'no'
-                changed=any(key in row_clean and str(row_clean[key])!=str(previous(key)) and (oid in row_ids or key in per_row_values.get(oid,{}) or key not in original_row_overrides.get(oid,{})) for key in context_keys)
-                if changed:
+                changed_context = {
+                    key for key in MATERIAL_CONTEXT & row_clean.keys()
+                    if str(row_clean[key]) != str(previous(key))
+                    and (oid in row_ids or key in per_row_values.get(oid, {})
+                         or key not in original_row_overrides.get(oid, {}))
+                }
+                if changed_context:
                     for key in ('S_allow_psi','SMYS_psi'):
                         if key not in row_clean:entry[key]=None
                         elif oid not in row_ids and key not in per_row_values.get(oid, {}):entry.pop(key,None)
                     if 'reviewed' not in row_clean:entry['reviewed']='no'
+                    if 'T_temp' not in row_clean and changed_context & TEMPERATURE_FACTOR_CONTEXT:
+                        entry['T_temp'] = None
                     try:
                         references = json.loads(original_row_overrides.get(oid, {}).get('source_config_reference', '{}'))
                     except (TypeError, ValueError):
@@ -374,8 +427,8 @@ class BatchService:
                                           if key not in CODE_DEPENDENT_INPUTS or entry.get(key) is not None}
                         if 'source_config_reference' not in row_clean:
                             entry['source_config_reference'] = json.dumps(references, sort_keys=True)
-                if (changed or {'S_allow_psi','SMYS_psi'}&set(row_clean)) and 'material_reference' not in row_clean:entry['material_reference']=''
-                elif changed and oid not in row_ids and 'material_reference' not in per_row_values.get(oid, {}):
+                if (changed_context or {'S_allow_psi','SMYS_psi'}&set(row_clean)) and 'material_reference' not in row_clean:entry['material_reference']=''
+                elif changed_context and oid not in row_ids and 'material_reference' not in per_row_values.get(oid, {}):
                     entry.pop('material_reference', None)
             db.execute('INSERT OR REPLACE INTO wf_batch_settings VALUES(?,?)',(comparison_id,json.dumps(config)))
             self._stale(db,comparison_id)
@@ -393,11 +446,23 @@ class BatchService:
         for source,target,unit in [('P_psi','P_MPa','psi'),('D_outside_in','D_outside_mm','in'),('D_inside_in','D_inside_mm','in'),('S_allow_psi','S_allow_MPa','psi'),('SMYS_psi','SMYS_MPa','psi')]:
             value=converted(source,unit)
             if value is not None:inputs[target]=value;trace[target]=dict(source=profile.get('fields',{}).get(source),converted=value,unit='MPa' if unit=='psi' else 'mm')
-        if inputs.get('D_inside_mm') is not None:inputs['R_inside_mm']=str(Decimal(inputs['D_inside_mm'])/2)
-        if inputs.get('S_allow_MPa') is not None:inputs['S_B313_MPa']=inputs['S_allow_MPa']
+        if inputs.get('D_inside_mm') is not None:
+            inputs['R_inside_mm'] = str(Decimal(inputs['D_inside_mm']) / 2)
+            trace['R_inside_mm'] = dict(reference='Half the resolved inside diameter', source=trace['D_inside_mm']['source'])
+        crown = raw('L_inside_crown_mm')
+        if crown not in ('', None):
+            inputs['L_inside_crown_mm'] = str(crown)
+            trace['L_inside_crown_mm'] = dict(source=profile.get('fields', {}).get('L_inside_crown_mm'), unit='mm')
+        if inputs.get('S_allow_MPa') is not None:
+            inputs['S_B313_MPa'] = inputs['S_allow_MPa']
+            trace['S_B313_MPa'] = trace['S_allow_MPa']
         for factor in ('E_joint','E_quality','W_reduction','Y_coefficient','F_class','F_design','E_weld','T_temp'):
             value=raw(factor)
-            if value not in ('',None):inputs[factor]=str(value)
+            if value not in ('', None):
+                inputs[factor] = str(value)
+                trace[factor] = dict(value=str(value), unit='dimensionless',
+                                     reference='Explicit component configuration' if factor in overrides else None,
+                                     source=profile.get('fields', {}).get(factor))
         from evaluator.engineering.references import b313_reference_factors
         for key, (value, reference) in b313_reference_factors(
             raw('material'), profile.get('geometry'), profile.get('code_family'),
@@ -468,7 +533,8 @@ class BatchService:
         config=dict(config)
         if config.get('workspace_review'):config.update(confirm_records=False,confirm_history=False,confirm_rules=False)
         if override.get('reviewed')=='yes':
-            config.update(confirm_records=True,confirm_history=True,confirm_rules=True)
+            config.update(confirm_records=True,confirm_rules=True)
+            if not config.get('workspace_review'):config['confirm_history']=True
         elif config.get('selected_ut_only') and override.get('code_owner_confirmed') == 'yes':
             # The selected UT sheet supplies measurements only. Saved manual
             # inputs can produce a draft under the explicitly confirmed code.
@@ -487,39 +553,86 @@ class BatchService:
                 p['geometry'] = detected_geometry
             for key in PROFILE_FIELDS:
                 if key in override:
-                    reference=override.get('dimension_reference') if key in {'D_outside_in','nominal_thickness_mm','nps','schedule'} else override.get('material_reference') if key=='S_allow_psi' else None
-                    p.setdefault('fields',{})[key]=dict(value=override[key],kind='reference_derived' if reference else 'manual_override',unit=(p.get('fields',{}).get(key) or {}).get('unit'),source_record=(source_profile.get('fields',{}).get(key)),basis=reference or 'Explicit batch configuration')
+                    reference=override.get('dimension_reference') if key in {'D_outside_in','nominal_thickness_mm','nps','schedule'} else override.get('material_reference') if key in {'S_allow_psi','SMYS_psi'} else None
+                    quantity = (p.get('fields', {}).get(key) or {}).get('unit')
+                    quantity = {'S_allow_psi': 'psi', 'SMYS_psi': 'psi',
+                                'L_inside_crown_mm': 'mm'}.get(key, quantity)
+                    kind = 'reference_derived' if reference and key not in {'S_allow_psi', 'SMYS_psi'} else 'manual_override'
+                    p.setdefault('fields', {})[key] = dict(
+                        value=override[key], kind=kind, unit=quantity,
+                        source_record=source_profile.get('fields', {}).get(key),
+                        basis=reference or 'Explicit batch configuration',
+                    )
             for key in PROFILE_TEXT:
                 if key in override:p[key]=override[key]
             if 'code_evidence' in override:p['code_evidence']=override['code_evidence']
             if 'code_owner_confirmed' in override:p['code_owner_confirmed']=override['code_owner_confirmed']=='yes'
             if 'code_asset_type' in override:p['code_asset_type']=override['code_asset_type']
-            context_changed=any(key in override and str(override[key])!=str(source_profile.get(key) if key in PROFILE_TEXT else _value(source_profile,key)) for key in ('material','code_family','code_edition','temperature_F','geometry','product_form','material_thickness_mm','material_condition_reference'))
+            context_changed=any(str(override[key])!=str(source_profile.get(key) if key in PROFILE_TEXT else _value(source_profile,key)) for key in MATERIAL_CONTEXT & override.keys())
             if context_changed:
                 for key in ('S_allow_psi','SMYS_psi'):
                     if key not in override:p.setdefault('fields',{})[key]=dict(value=None,kind='invalidated',basis='Material/code/temperature changed; property must be supplied for this context')
+            grade = item.get('ut_literal_material')
+            if grade and not _value(p, 'material') and p.get('code_owner_confirmed'):
+                p['material'] = grade['value']
+                p.setdefault('fields', {})['material'] = dict(
+                    value=grade['value'], kind='literal', cell=grade['cell'],
+                    basis=f"{current['sheet_name']}!{grade['cell']}",
+                )
+            from evaluator.engineering.references import (
+                AMBIENT_TEMPERATURE_BASIS, AMBIENT_TEMPERATURE_F, material_stress,
+            )
+            from evaluator.engineering.code_context import DEFAULT_EDITIONS
+            code = p.get('code_family')
+            if (code in {'ASME B31.3', 'ASME B31.8', 'ASME VIII-1'}
+                    and p.get('code_edition') == DEFAULT_EDITIONS[code]
+                    and _value(p, 'temperature_F') in (None, '')):
+                p.setdefault('fields', {})['temperature_F'] = dict(
+                    value=AMBIENT_TEMPERATURE_F, kind='assumption', unit='°F',
+                    basis=AMBIENT_TEMPERATURE_BASIS,
+                )
             if _value(p, 'S_allow_psi') in (None, ''):
-                from evaluator.engineering.references import lowest_material_stress, material_stress
-                args = (_value(p, 'material'), p['geometry'], p.get('code_family'), p.get('code_edition'))
-                product = p.get('product_form')
-                conditions = dict(material_thickness_mm=p.get('material_thickness_mm'),
-                                  material_condition_reference=p.get('material_condition_reference'))
-                temperature = _value(p, 'temperature_F')
-                if temperature in (None, ''):
-                    stress = lowest_material_stress(*args, product, **conditions)
-                    if stress:
-                        p['fields']['temperature_F'] = dict(
-                            value=stress['temperature_F'], kind='reference_derived', unit='F',
-                            basis='Lowest eligible library temperature; confirm actual design temperature.',
-                        )
-                else:
-                    stress = material_stress(*args, temperature, product, **conditions)
+                stress = material_stress(
+                    _value(p, 'material'), p['geometry'], p.get('code_family'), p.get('code_edition'),
+                    _value(p, 'temperature_F'), p.get('product_form'),
+                    material_thickness_mm=p.get('material_thickness_mm'),
+                    material_condition_reference=p.get('material_condition_reference'),
+                )
                 if stress:
                     p['fields']['S_allow_psi'] = dict(
                         value=stress['S_allow_psi'], kind='reference_derived', unit='psi',
                         basis=stress['reference'], source_sha256=stress['source_sha256'],
                     )
-        row=dict(id=oid or 'history-'+str(pair['id']),pair_id=pair['id'],current_id=oid,previous_id=old['observation_id'] if old else None,
+        structural_lookup_issue = None
+        if p and p['geometry'] == 'straight_pipe' and override.get('structural_class') and not override.get('structural_minimum_mm'):
+            from evaluator.engineering.structural_reference import pipe_structural_reference
+            table_temperature = override.get('structural_temperature')
+            if table_temperature in (None, 'exact'):
+                temperature = _num(_value(p, 'temperature_F'))
+                table_temperature = str(int(temperature)) if temperature in (Decimal(400), Decimal(750)) else None
+            structural = pipe_structural_reference(
+                _value(p, 'material'), _value(p, 'nps'), override['structural_class'], table_temperature,
+            )
+            if structural:
+                value, citation = structural
+                applicability = str(override.get('structural_applicability_reference') or '').strip()
+                if config.get('workspace_review') and not applicability:
+                    structural_lookup_issue = (f'RP 574 Annex D example gives {value} mm, but is not adopted. '
+                                               'Document the applicable support, span, load and temperature basis, '
+                                               'or supply a reviewed structural minimum.')
+                else:
+                    p['fields']['structural_minimum_mm'] = dict(
+                        value=str(value), kind='reference_derived', unit='mm',
+                        basis=citation + ' · Annex D example applicability: ' + (applicability or 'legacy reviewed basis'),
+                    )
+            elif table_temperature is None:
+                structural_lookup_issue = 'Choose an RP 574 Annex D example temperature or supply a reviewed structural minimum.'
+            else:
+                structural_lookup_issue = 'No RP 574 Annex D carbon-steel entry for this material, NPS and pressure class.'
+        source_row_history = item.get('source_row_history', False)
+        approved_history = source_row_history or history_confirmed(pair) or (not config.get('workspace_review')
+            and config.get('confirm_history') is True and pair.get('kind') == 'matched')
+        row=dict(history_confirmed=approved_history, source_row_history=source_row_history, history_kind=pair.get('kind'), id=oid or 'history-'+str(pair['id']),pair_id=pair['id'],current_id=oid,previous_id=old['observation_id'] if old else None,
                  detected_geometry=detected_geometry,
                  location=' / '.join(_location(current or old)) if current or old else 'Ambiguous source location',group_id=gid,profile_id=p['id'] if p else None,profile=p,
                  candidate_profile_ids=[candidate['id'] for candidate in item.get('candidates',[])],
@@ -528,11 +641,31 @@ class BatchService:
                  inspection_date=current['inspection_date'] if current else None,previous_inspection_date=old['inspection_date'] if old else None,nominal_size=item['nominal_size'],assignment_basis=item['assignment_basis'],
                  required_thickness_mm=None,pressure_thickness_mm=None,adopted_rate_mm_year=None,apparent_rate_mm_year=None,elapsed_days=None,issues=[],input_trace={},outputs={},output_readiness={})
         issues=row['issues'];blocked=False
+        if structural_lookup_issue:
+            issues.append(structural_lookup_issue)
         fitting_geometry = (p or {}).get('geometry', detected_geometry)
+        screen_fitting = (config.get('straight_pipe_fitting_screen', False)
+                          and fitting_geometry in {'elbow', 'tee', 'reducer', 'branch', 'fitting'}
+                          and detected_geometry != 'sleeve_tee')
+        if screen_fitting:
+            self._fitting_progress(row, item, p or {}, override, fitting_geometry, screen_as_pipe=True)
+            progress = row['fitting_progress']
+            screen = progress.get('straight_pipe_screen')
+            row['routing'] = dict(status='STRAIGHT_PIPE_SCREENING_ONLY', geometry=fitting_geometry)
+            row['input_trace'] = dict(overrides=override, basis='straight_pipe_screening',
+                                      history={'pairing_basis': SOURCE_ROW_BASIS} if source_row_history else {})
+            row['issues'] = list(dict.fromkeys([
+                'Straight-pipe screening only; not a fitting MAWP or an approved inspection date.',
+                *progress.get('screening_missing', ()),
+            ]))
+            for key in ('remaining_life_years','inspection_interval_years','due_date','mawp_MPa','forecast_mawp_MPa'):
+                row[key] = None
+            result = self._withheld_row7(row, ('remaining_life_years','inspection_interval_years','due_date','mawp_MPa','forecast_mawp_MPa'))
+            if screen and screen.get('assessment'):
+                result['evaluation_status'] = 'DRAFT STRAIGHT-PIPE SCREENING ONLY'
+            return result
         if fitting_geometry in {'elbow', 'tee', 'reducer'}:
-            self._fitting_progress(row, item, p or {}, override, fitting_geometry,
-                                   screen_as_pipe=(config.get('straight_pipe_fitting_screen', False)
-                                                   and detected_geometry != 'sleeve_tee'))
+            self._fitting_progress(row, item, p or {}, override, fitting_geometry)
         if detected_geometry == 'sleeve_tee':
             row['routing'] = dict(status='SLEEVE_T_REVIEW_REQUIRED', geometry='sleeve_tee')
             if override.get('sleeve_assessment_record'):
@@ -603,10 +736,7 @@ class BatchService:
         # Historical rates are independent of engineering-record readiness.
         source_year_days=(p or {}).get('year_days')
         year_days=override.get('year_days') or config.get('year_days') or source_year_days or '365.2425'
-        selected_ut_pair = (config.get('selected_ut_only') and current and old
-                            and (current['source_id'], current['sheet_name']) == (old['source_id'], old['sheet_name'])
-                            and self.flow._key(current) is not None and self.flow._key(current) == self.flow._key(old))
-        if current and old and pair['kind'] in {'matched','lifecycle_mismatch'} and (pair.get('accepted') or config.get('confirm_history') or selected_ut_pair):
+        if current and old and approved_history:
             if any(reading.get('review_status') == 'excluded' for reading in (current, old)):
                 issues.append('HISTORY_READING_EXCLUDED')
             elif old['raw_unit']!=current['raw_unit'] or current['raw_unit']!='mm':issues.append('HISTORY_UNIT_MISMATCH')
@@ -628,7 +758,8 @@ class BatchService:
         required=_num(raw('required_thickness_mm'),True);pressure=_num(raw('pressure_thickness_mm'),True);structural=_num(raw('structural_minimum_mm'))
         design_changed=any(k in override and str(override[k])!=str(source_profile.get(k) if k in PROFILE_TEXT else _value(source_profile,k)) for k in PROFILE_FIELDS|{'geometry','code_family','code_edition'})
         observed = _num(row['apparent_rate_mm_year'], True)
-        initial = item.get('initial')
+        # The earliest same-label record has not been independently confirmed.
+        initial = item.get('initial') if not config.get('workspace_review') else None
         long_term = None
         if (is_straight_process_pipe and initial and current and row['apparent_rate_mm_year'] is not None
                 and _num(_current(initial), True) is not None and _num(_current(current), True) is not None):
@@ -640,20 +771,30 @@ class BatchService:
                 pass
         calculated = max((value for value in (observed, long_term) if value is not None and value > 0), default=None)
         selected_rate = _num(override.get('adopted_rate_mm_year'), True)
-        use_selected = 'adopted_rate_mm_year' in override and not (
-            is_straight_process_pipe and calculated is not None and 'THICKNESS_INCREASE_REVIEW' not in issues)
-        adopted = selected_rate if use_selected else calculated
-        rate_basis = ('Reviewed selected rate' if use_selected else 'Calculated from matched UT')
+        if selected_rate is not None and config.get('workspace_review') and not approved_history:
+            if override.get('reviewed') != 'yes' or not str(override.get('assumed_rate_reference') or '').strip():
+                selected_rate = None
+                issues.append('REVIEWED_ASSUMED_RATE_BASIS_REQUIRED')
+        use_selected = selected_rate is not None and not (is_straight_process_pipe and calculated is not None)
+        documented_rate = override.get('reviewed') == 'yes' and bool(str(override.get('adopted_rate_reference') or '').strip())
         measured_rate = _num(row['apparent_rate_mm_year'], signed=True)
-        selected_fallback = measured_rate is not None and measured_rate <= 0 and selected_rate is not None
-        if selected_fallback:
-            adopted = selected_rate
+        if (config.get('workspace_review') and is_straight_process_pipe and calculated is not None
+                and selected_rate is not None and selected_rate > calculated):
+            if documented_rate:
+                use_selected = True
+            else:
+                issues.append('HIGHER_SELECTED_RATE_REVIEW_BASIS_REQUIRED')
+        if (config.get('workspace_review') and measured_rate is not None and measured_rate < 0
+                and not config.get('allow_increase')):
+            use_selected = False
+        adopted = selected_rate if use_selected else calculated
+        rate_basis = ('Reviewed assumed rate; no confirmed UT history' if use_selected and not approved_history
+                      else 'Reviewed selected rate above measured UT rate' if use_selected and calculated is not None and is_straight_process_pipe
+                      else 'Reviewed selected rate' if use_selected else 'Calculated from matched UT')
+        if use_selected and measured_rate is not None and measured_rate <= 0:
             rate_basis = 'Selected rate used because measured corrosion rate is zero or negative'
-            if 'THICKNESS_INCREASE_REVIEW' in issues:
-                issues.remove('THICKNESS_INCREASE_REVIEW')
         if not use_selected and long_term is not None and calculated == long_term and long_term != observed:
-            if not selected_fallback:
-                rate_basis = 'Long-term rate gives the shorter draft remaining life'
+            rate_basis = 'Long-term rate gives the shorter draft remaining life'
         inputs={};input_trace={};rule=override.get('rule', config.get('rule'))
         mode=config.get('basis','provided')
         if design_changed and mode=='provided':
@@ -728,8 +869,6 @@ class BatchService:
             source_cell = interval.get('source_cell') or p['fields'].get('selected_interval_years', {}).get('cell')
             interval_reference = f"{p['sheet']}!{source_cell}" if source_cell else 'Recognized workbook interval policy'
         ut_class = override.get('api570_ut_class')
-        if not ut_class and config.get('selected_ut_only') and p and p.get('code_owner_confirmed'):
-            ut_class = 'conservative'
         if (not interval and is_straight_process_pipe and route and route.can_attempt_arithmetic
                 and p.get('code_asset_type') in {'process_piping', 'production_flowline'}):
             from evaluator.engineering.reference_rules import API570_UT_CAP_YEARS, API570_UT_POLICY_REFERENCE
@@ -745,6 +884,14 @@ class BatchService:
         default_fraction, default_cap = (None, None) if config.get('workspace_review') else (.5, 10)
         fraction = override.get('interval_fraction') or interval.get('fraction', default_fraction)
         cap = override.get('interval_cap_years') or interval.get('cap_years', default_cap)
+        if (config.get('workspace_review') and is_straight_process_pipe and route and route.can_attempt_arithmetic
+                and p.get('code_asset_type') in {'process_piping', 'production_flowline'} and ut_class in {'1','2','3'}):
+            from evaluator.engineering.reference_rules import API570_UT_CAP_YEARS, API570_UT_POLICY_REFERENCE
+            limit = API570_UT_CAP_YEARS[ut_class]
+            reviewed_fraction, reviewed_cap = _num(fraction, True), _num(cap, True)
+            fraction = str(min(reviewed_fraction, Decimal('0.5'))) if reviewed_fraction is not None else '0.5'
+            cap = str(min(reviewed_cap, Decimal(limit))) if reviewed_cap is not None else limit
+            interval_reference = f'{API570_UT_POLICY_REFERENCE}, Class {ut_class} thickness measurements'
         if config.get('workspace_review') and (fraction is None or cap is None):
             issues.append('INSPECTION_POLICY_REQUIRED')
         try:
@@ -754,6 +901,8 @@ class BatchService:
         if not isinstance(source_refs, dict):
             source_refs = {}
         policy_trace = dict(fraction=fraction, cap_years=cap, reference=interval_reference)
+        if ut_class in {'1','2','3','4'} and is_straight_process_pipe:
+            policy_trace['service_class'] = ut_class
         for key in ('interval_fraction', 'interval_cap_years'):
             if key in override:
                 policy_trace[key + '_reference'] = source_refs.get(key) or 'Reviewed input'
@@ -787,8 +936,14 @@ class BatchService:
                    rule=rule,maximum_interval_years=None,selected_interval_years=str(selected_interval) if selected_interval is not None else None,
                    scheduled_due_date=scheduled_date,next_inspection_years=str(next_inspection_years) if next_inspection_years is not None else None,forecast_policy=forecast_policy,
                    input_trace=dict(history=dict(formula='(previous thickness - current thickness) / elapsed years',source_reference='Paired UT readings; see assigned pipeline assessment basis' if (p or {}).get('code_family') in {'ASME B31.4', 'ASME B31.8'} else 'API 570 fifth edition 7.1.2',previous_date=old['inspection_date'] if old else None,current_date=current['inspection_date'] if current else None,elapsed_basis='calendar months / 12' if old and current and len(old.get('inspection_date') or '')==len(current.get('inspection_date') or '')==7 else 'elapsed days / year_days'),profile_fields=(p or {}).get('fields',{}),normalized_design=input_trace,design_inputs=inputs,pressure_checks=pressure_checks,overrides=override,basis=mode,interval_policy=dict(fraction=fraction,cap_years=cap),forecast_policy=forecast_policy,year_days=year_days,source_rate_selected=False,rate_basis='manual override' if 'adopted_rate_mm_year' in override else 'calculated historical CR'))
+        if source_row_history:
+            row['input_trace']['history']['pairing_basis'] = SOURCE_ROW_BASIS
         row['input_trace']['interval_policy'] = policy_trace
         row['input_trace']['rate_basis'] = rate_basis
+        if use_selected and adopted is not None and not approved_history:
+            row['input_trace']['assumed_rate_reference'] = override.get('assumed_rate_reference')
+        if use_selected and adopted is not None and documented_rate:
+            row['input_trace']['adopted_rate_reference'] = override['adopted_rate_reference']
         row['input_trace']['source_rate_selected'] = use_selected and adopted is not None
         if override.get('inspection_code_reference'):
             row['input_trace']['inspection_code_reference'] = override['inspection_code_reference']
@@ -810,6 +965,21 @@ class BatchService:
                 if values[key] is not None and other[key] is not None:
                     values[key]=str(min(Decimal(values[key]),Decimal(other[key])));values['trace'][key]['longitudinal_check']=other['trace'][key]
                 else:values[key]=None;values['issues'][key]+=other['issues'][key]
+        if config.get('workspace_review'):
+            margin = _num(values.get('thickness_margin_mm'), signed=True)
+            forecast_basis = values.get('trace', {}).get('forecast_mawp_MPa', {}).get('horizon_basis')
+            invalid_wall_or_rate = required is None or adopted is None or (margin is not None and margin <= 0)
+            invalid_policy = (fraction is None or cap is None
+                              or 'SELECTED_INTERVAL_EXCEEDS_CALCULATED_MAXIMUM' in values['issues']['inspection_interval_years']
+                              or values.get('maximum_inspection_interval_years') is None)
+            withheld = []
+            if invalid_wall_or_rate or invalid_policy:
+                withheld.extend(('inspection_interval_years','due_date'))
+                if invalid_wall_or_rate or inspection_pressure or forecast_basis in {'next_inspection_interval','manual_interval_override'}:
+                    withheld.append('forecast_mawp_MPa')
+            for key in withheld:
+                values[key] = None
+                values['issues'][key].append('ROUTINE_FORECAST_WITHHELD_CHECK_GOVERNING_WALL_RATE_AND_INTERVAL')
         row['maximum_interval_years']=values['maximum_inspection_interval_years']
         if 'SELECTED_INTERVAL_EXCEEDS_CALCULATED_MAXIMUM' in values['issues']['inspection_interval_years']:
             issues.append('SELECTED_INTERVAL_EXCEEDS_CALCULATED_MAXIMUM')
@@ -827,17 +997,17 @@ class BatchService:
         from evaluator.engineering.code_context import CODES_BY_ASSET
         from evaluator.engineering.fitting_review import bend_pressure_psi, fitting_wall_progress, qualified_pressure_psi
         from evaluator.engineering.reference_rules import API570_UT_CAP_YEARS, API570_UT_POLICY_REFERENCE
-        from evaluator.engineering.references import b313_reference_factors
+        from evaluator.engineering.references import B313_FITTING_SCREEN_E_BASIS, b313_reference_factors
 
         def usable(reading, value):
             return value if reading and reading['raw_unit'] == 'mm' and reading.get('review_status') != 'excluded' else None
 
         result = fitting_wall_progress(
-            usable(item['previous'], row['previous_thickness_mm']),
+            usable(item['previous'], row['previous_thickness_mm']) if row['history_confirmed'] else None,
             usable(item['current'], row['current_thickness_mm']),
             row['previous_inspection_date'], row['inspection_date'],
             interval=override.get('selected_interval_years'),
-            adopted=override.get('adopted_rate_mm_year') if override.get('reviewed') == 'yes' else None,
+            adopted=override.get('adopted_rate_mm_year') if (override.get('reviewed') == 'yes' and (row['history_confirmed'] or str(override.get('assumed_rate_reference') or '').strip())) else None,
         )
         row['fitting_progress'] = result
         row['apparent_rate_mm_year'] = result.get('observed_rate_mm_year')
@@ -852,41 +1022,99 @@ class BatchService:
                                          profile.get('code_family'), profile.get('code_edition'),
                                          _value(profile, 'temperature_F'))
         if screen_as_pipe:
-            result['screening_missing'] = [] if routed else ['Confirm the B31.3-2024 code basis for this fitting.']
-        if routed:
+            from evaluator.engineering.batch_rules import pressure_psi
+
+            needed = result['screening_missing'] = []
+            if not routed:
+                needed.append('Confirm B31.3-2024 and the applicable service boundary before pipe screening.')
+                return
             benchmark = {
-                'E_quality': override.get('E_quality') or '1',
-                'W_reduction': override.get('W_reduction') or factors.get('W_reduction', (None,))[0],
-                'Y_coefficient': override.get('Y_coefficient') or factors.get('Y_coefficient', (None,))[0],
+                key: override.get(key) or factors.get(key, (None,))[0]
+                for key in ('E_quality', 'W_reduction', 'Y_coefficient')
             }
-            for key, source, unit, target in (
-                ('P_MPa', 'P_psi', 'psi', 'MPa'),
-                ('S_B313_MPa', 'S_allow_psi', 'psi', 'MPa'),
-                ('D_outside_mm', 'D_outside_in', 'in', 'mm'),
+            quality_basis = 'Entered screening override' if override.get('E_quality') else None
+            if benchmark['E_quality'] is None and all(key in factors for key in ('W_reduction', 'Y_coefficient')):
+                benchmark['E_quality'] = '1'
+                quality_basis = B313_FITTING_SCREEN_E_BASIS
+            elif quality_basis is None and 'E_quality' in factors:
+                quality_basis = factors['E_quality'][1]
+            labels = {'E_quality':'Quality factor E', 'W_reduction':'Weld reduction factor W',
+                      'Y_coefficient':'Coefficient Y'}
+            for key, source, unit, target, label in (
+                ('P_MPa', 'P_psi', 'psi', 'MPa', 'Design pressure'),
+                ('S_B313_MPa', 'S_allow_psi', 'psi', 'MPa', 'Documented allowable stress'),
+                ('D_outside_mm', 'D_outside_in', 'in', 'mm', 'Outside diameter or NPS and schedule'),
             ):
                 value = _num(_value(profile, source), True)
                 benchmark[key] = convert(value, unit, target) if value is not None else None
-            if screen_as_pipe:
-                labels = {
-                    'P_MPa': 'Design pressure', 'S_B313_MPa': 'Allowable stress S',
-                    'D_outside_mm': 'Outside diameter or NPS and schedule',
-                    'W_reduction': 'Weld strength reduction factor', 'Y_coefficient': 'Y coefficient',
-                }
-                result['screening_missing'].extend(label for key, label in labels.items() if benchmark[key] is None)
-            if all(value is not None for value in benchmark.values()):
-                reference = pressure_thickness('B31_3_304_1_2', benchmark)
-                if reference['value'] is not None:
-                    pressure_wall = Decimal(reference['value'])
-                    structural = _num(override.get('structural_minimum_mm', _value(profile, 'structural_minimum_mm')))
-                    allowance = _num(override.get('allowance_mm')) or Decimal(0)
-                    result['straight_pipe_screen'] = dict(
-                        pressure_wall_mm=str(pressure_wall),
-                        required_wall_mm=str(max(pressure_wall + allowance, structural)) if structural is not None else None,
-                        quality_factor=str(benchmark['E_quality']),
-                        assumed_quality_factor=not bool(override.get('E_quality')),
-                        weld_reduction_factor=str(benchmark['W_reduction']),
-                        y_coefficient=str(benchmark['Y_coefficient']),
-                    )
+                labels[key] = label
+            needed.extend(label for key, label in labels.items() if benchmark[key] is None)
+            structural = _num(override.get('structural_minimum_mm', _value(profile, 'structural_minimum_mm')), True)
+            if structural is None:
+                needed.append('Structural minimum thickness')
+            if wall is None:
+                needed.append('Current UT wall in mm')
+            if needed:
+                return
+            reference = pressure_thickness('B31_3_304_1_2', benchmark)
+            if reference['value'] is None:
+                needed.extend(reference['issues'])
+                return
+            pressure_wall = Decimal(reference['value'])
+            allowance = _num(override.get('allowance_mm')) or Decimal(0)
+            required = max(pressure_wall + allowance, structural)
+            observed = _num(result.get('observed_rate_mm_year'), signed=True)
+            rate = observed if observed is not None and observed > 0 else None
+            rate_basis = ('Calculated from same-row UT history' if row.get('source_row_history') else
+                          'Calculated from confirmed UT history') if rate is not None else None
+            proposed = _num(override.get('adopted_rate_mm_year'), True)
+            reviewed_assumption = override.get('reviewed') == 'yes' and str(override.get('assumed_rate_reference') or '').strip()
+            if not row['history_confirmed']:
+                if proposed is not None and reviewed_assumption:
+                    rate, rate_basis = proposed, 'Reviewed assumed rate; no confirmed UT history'
+                else:
+                    needed.append('Confirm paired UT history or enter a reviewed assumed rate and reference.')
+            elif observed is not None and observed < 0:
+                if proposed is not None and override.get('allow_increase') == 'yes' and str(override.get('review_note') or '').strip():
+                    rate, rate_basis = proposed, 'Selected rate after review of increased measured wall'
+                else:
+                    needed.append('Review corrosion rate after an increase in measured wall')
+            elif rate is None:
+                if proposed is not None:
+                    rate, rate_basis = proposed, 'Selected rate where measured UT did not establish a positive rate'
+                else:
+                    needed.append('Enter a positive selected corrosion rate')
+            elif (proposed is not None and proposed > rate and override.get('reviewed') == 'yes'
+                  and str(override.get('adopted_rate_reference') or '').strip()):
+                rate, rate_basis = proposed, 'Reviewed selected rate above measured UT rate'
+            ut_class = override.get('api570_ut_class')
+            cap = API570_UT_CAP_YEARS.get(ut_class)
+            schedule_basis = (f'{API570_UT_POLICY_REFERENCE} · Class {ut_class} · draft screening only'
+                              if cap else None)
+            if not cap:
+                needed.append('Class 4: use the owner-operator inspection plan.' if ut_class == '4'
+                              else 'Choose API 570 service class in Code basis')
+            calculation = outputs(wall, required, rate, row['inspection_date'],
+                rule='B31_3_304_1_2', design_inputs=benchmark, allowance_mm=allowance,
+                inspection_pressure=True, structural_minimum_mm=structural,
+                interval_fraction='0.5' if cap else None, interval_cap_years=cap)
+            draft_date = calculation['due_date']
+            if calculation['remaining_life_years'] == '0':
+                needed.append('At or below required screening wall: no draft planning date.')
+            elif calculation['inspection_interval_years'] and not draft_date:
+                needed.append('Confirm the current UT date before calculating a draft planning date.')
+            result['straight_pipe_screen'] = dict(
+                assessment=True, pressure_wall_mm=str(pressure_wall), required_wall_mm=str(required),
+                quality_factor=str(benchmark['E_quality']), quality_factor_basis=quality_basis,
+                assumed_quality_factor=quality_basis == B313_FITTING_SCREEN_E_BASIS,
+                rate_basis=rate_basis, weld_reduction_factor=str(benchmark['W_reduction']),
+                y_coefficient=str(benchmark['Y_coefficient']), pressure_psi=pressure_psi(calculation['mawp_MPa']),
+                remaining_life_years=calculation['remaining_life_years'], rate_mm_year=str(rate) if rate is not None else None,
+                interval_years=calculation['inspection_interval_years'] if draft_date else None, due_date=draft_date,
+                schedule_basis=schedule_basis, inspection_class=ut_class if cap else None,
+                schedule_trace=calculation['trace']['due_date'] if draft_date else None,
+            )
+            return
         minimum = _num(override.get('required_thickness_mm'), True)
         life_reference = (override.get('fitting_life_reference') or '').strip()
         observed = _num(result.get('observed_rate_mm_year'), signed=True)
@@ -901,34 +1129,6 @@ class BatchService:
         elif selected is not None and (override.get('reviewed') == 'yes' or override.get('allow_increase') == 'yes'):
             if observed is None or observed >= 0 or override.get('allow_increase') == 'yes':
                 rate = max(rate or Decimal(0), selected)
-        screen = result.get('straight_pipe_screen')
-        if screen_as_pipe and routed:
-            if override.get('structural_minimum_mm', _value(profile, 'structural_minimum_mm')) in (None, ''):
-                result['screening_missing'].append('Structural minimum thickness')
-            if observed is not None and observed <= 0 and selected is None:
-                result['screening_missing'].append('Enter a positive selected corrosion rate')
-        if (screen_as_pipe and screen and wall is not None
-                and profile.get('code_asset_type') in {'process_piping', 'production_flowline'}):
-            from evaluator.engineering.batch_rules import pressure_psi
-
-            caps = API570_UT_CAP_YEARS
-            cap = Decimal(caps.get(override.get('api570_ut_class'), min(caps.values(), key=Decimal)))
-            cap = min(cap, _num(override.get('interval_cap_years'), True) or cap)
-            fraction = min(Decimal('0.5'), _num(override.get('interval_fraction'), True) or Decimal('0.5'))
-            pipe_rate = rate
-            calculation = outputs(
-                wall, screen['required_wall_mm'], pipe_rate, row['inspection_date'],
-                interval_fraction=fraction, interval_cap_years=cap,
-                rule='B31_3_304_1_2', design_inputs=benchmark, allowance_mm=allowance,
-                selected_interval_years=override.get('selected_interval_years'),
-                inspection_pressure=True, structural_minimum_mm=structural,
-            )
-            screen.update(assessment=True, remaining_life_years=calculation['remaining_life_years'],
-                          rate_mm_year=str(pipe_rate) if pipe_rate is not None else None,
-                          pressure_trace=calculation['trace']['forecast_mawp_MPa'],
-                          interval_years=(calculation['inspection_interval_years'] if calculation['due_date'] else None),
-                          due_date=calculation['due_date'], pressure_psi=pressure_psi(calculation['mawp_MPa']),
-                          forecast_pressure_psi=pressure_psi(calculation['forecast_mawp_MPa']))
         if routed and wall is not None and minimum is not None and life_reference and override.get('reviewed') == 'yes':
             available_wall = Decimal(wall) - minimum
             if rate is not None or available_wall <= 0:
@@ -1065,7 +1265,7 @@ class BatchService:
             if (override.get('reviewed') != 'yes' or override.get('fitting_geometry') != geometry
                     or not override.get('fitting_reference')):
                 raise ValueError('Confirm the fitting rating check and its assessment reference.')
-            if (not item['current'] or not item['previous'] or item['pair']['kind'] not in {'matched','lifecycle_mismatch'}
+            if (not item['current'] or not item['previous'] or not row.get('history_confirmed')
                     or any(reading['raw_unit'] != 'mm' or reading.get('review_status') == 'excluded'
                            for reading in (item['current'],item['previous']))):
                 raise ValueError('A comparable previous and current UT pair in mm is required.')
@@ -1174,20 +1374,35 @@ class BatchService:
         if override.get('reviewed')!='yes':
             row['issues'].append('PROFILE_SCOPE_NOT_CONFIRMED')
             return self._withheld_row7(row,output_keys)
+        from evaluator.engineering.references import b313_reference_factors, AMBIENT_TEMPERATURE_F
+        factors = b313_reference_factors(inputs['material'], p.get('geometry'), family,
+                                         p.get('code_edition'), _value(p,'temperature_F') or AMBIENT_TEMPERATURE_F)
+        for key, expected in (('E_quality', Decimal('1')), ('W_reduction', Decimal('1')), ('Y_coefficient', Decimal('0.4'))):
+            actual = raw(key)
+            if actual in ('', None):
+                actual = factors.get(key, (None,))[0]
+            if _num(actual) != expected:
+                row['issues'].append(f'ROW7_FACTOR_NOT_APPLICABLE: {key}; use the assigned-code method with documented inputs.')
+                return self._withheld_row7(row, output_keys)
         try:
-            if not item['current'] or not item['previous'] or item['pair']['kind'] not in {'matched','lifecycle_mismatch'}:
-                raise ValueError('A unique previous/current reading pair is required')
+            if not item['current'] or not item['previous'] or not row.get('history_confirmed'):
+                raise ValueError('Confirm the physical previous/current UT pair before using the Row 7 method.')
             if any(r.get('raw_unit') != 'mm' or r.get('review_status') == 'excluded' for r in (item['current'], item['previous'])):
                 raise ValueError('Both readings must be included measurements in mm')
             missing = [key for key,value in inputs.items() if value in (None,'') and key not in {'selected_cr','nominal_mm'}]
             if missing:
                 raise ValueError('Missing inputs: ' + ', '.join(missing))
             result = calculate(inputs)
+            result['result'] = ('Above workbook screening threshold' if result['result'] == 'Safe'
+                                else 'At or below workbook screening threshold')
+            if result['remaining_life'] == 0:
+                result['next_inspection'] = None
+                result['interval'] = None
             row.update(row7=result, elapsed_days=result['elapsed_days'],
                        pressure_thickness_mm=str(result['pressure_mm']), required_thickness_mm=str(result['required_mm']),
                        apparent_rate_mm_year=str(result['calculated_cr']), adopted_rate_mm_year=str(result['cr_used']),
-                       remaining_life_years=str(result['remaining_life']), inspection_interval_years=str(result['interval']),
-                       maximum_inspection_interval_years=str(result['interval']), maximum_interval_years=str(result['interval']),
+                       remaining_life_years=str(result['remaining_life']), inspection_interval_years=str(result['interval']) if result['interval'] is not None else None,
+                       maximum_inspection_interval_years=str(result['interval']) if result['interval'] is not None else None, maximum_interval_years=str(result['interval']) if result['interval'] is not None else None,
                        thickness_margin_mm=str(float(inputs['current_mm'])-result['required_mm']),
                        due_date=result['next_inspection'], mawp_MPa=str(result['current_pressure_psi']*.006894757293) if result['current_pressure_psi'] is not None else None,
                        forecast_mawp_MPa=str(result['mawp_psi']*.006894757293) if result['remaining_life'] > 0 else None)
@@ -1256,7 +1471,7 @@ class BatchService:
             summarize_bends(rows)
             current_ids={r['observation_id'] for r in self.flow._selection(*comp['current_selection'])}
             if current_ids!={r['current_id'] for r in rows if r['current_id']}:raise ValueError('Batch coverage did not reconcile to current observations')
-            result=dict(id=str(uuid.uuid4()),comparison_id=comparison_id,asset=comp['asset'],input_revision=self.flow.revision(),status='DRAFT / NOT VALIDATED',rule_version=VERSION,
+            result=dict(id=str(uuid.uuid4()),comparison_id=comparison_id,asset=comp['asset'],input_revision=self.flow.revision(),status='DRAFT / NOT VALIDATED',rule_version=VERSION, coverage=history_coverage(comp),
                         profile_sheet=config['profile_sheet'],settings=config,rows=rows,source_snapshot=comp,profiles=profiles,
                         summary=dict(current=len(current_ids),life_evaluated=sum(r['remaining_life_years'] is not None for r in rows),interval_evaluated=sum(r['inspection_interval_years'] is not None for r in rows),mawp_evaluated=sum(r['mawp_MPa'] is not None for r in rows),date_evaluated=sum(r['due_date'] is not None for r in rows),issues=dict(Counter(i for r in rows for i in r['issues']))))
             with self.flow.change('Calculate component batch evaluation',inputs=False,expected=self.flow.revision(),actor='Local batch reviewer',reason='Component-specific source profiles and explicit grouped policy') as tx:

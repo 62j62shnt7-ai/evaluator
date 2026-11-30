@@ -1,5 +1,6 @@
 """Explicit candidate-formula arithmetic; results never assert equipment fitness."""
 from decimal import Decimal
+import re
 
 REQUIRED={
  'API650_ONE_FOOT_PRODUCT':('D_m','H_m','G','Sd_MPa','CA_mm'),
@@ -15,6 +16,41 @@ REQUIRED={
  'B31_4_403_2_1':('P_MPa','D_outside_mm','F_design','E_weld','SMYS_MPa'),
  'B31_8_841_1_1':('P_MPa','D_outside_mm','SMYS_MPa','F_class','E_weld','T_temp'),
  'API570_T_REQUIRED':('t_pressure_mm','t_structural_mm'),
+}
+
+
+# Display metadata shared by the guide and the saved calculation trace.
+INPUT_DETAILS = {
+    'P_MPa': ('P', 'Design pressure', 'MPa', 'Applicable design record or line list'),
+    'D_outside_mm': ('D', 'Pipe outside diameter', 'mm', 'Drawing, documented dimension, or selected RP 574 size'),
+    'D_inside_mm': ('D', 'Inside diameter', 'mm', 'Vessel drawing or documented inside dimension'),
+    'R_inside_mm': ('R', 'Inside radius', 'mm', 'Half the documented inside diameter'),
+    'L_inside_crown_mm': ('L', 'Inside crown radius', 'mm', 'Head drawing or documented inside geometry'),
+    'S_allow_MPa': ('S', 'Allowable stress', 'MPa', 'II-D material, product form and temperature or reviewed stress record'),
+    'S_B313_MPa': ('S', 'Basic allowable stress', 'MPa', 'B31.3 material, product form and temperature or reviewed stress record'),
+    'E_joint': ('E', 'Joint efficiency', 'dimensionless', 'Applicable weld joint and examination records'),
+    'E_quality': ('E', 'Pipe quality factor', 'dimensionless', 'Construction code and pipe manufacturing specification'),
+    'W_reduction': ('W', 'Weld strength reduction factor', 'dimensionless', 'Construction code, material and design metal temperature'),
+    'Y_coefficient': ('Y', 'Pressure thickness coefficient', 'dimensionless', 'Construction code, material and design metal temperature'),
+    'SMYS_MPa': ('SMYS', 'Specified minimum yield strength', 'MPa', 'Material specification, grade and manufacturing form'),
+    'E_weld': ('E', 'Pipeline weld factor', 'dimensionless', 'Pipe specification, manufacturing method and applicable code table'),
+    'F_class': ('F', 'Gas pipeline design factor', 'dimensionless', 'Reviewed location class and design conditions'),
+    'F_design': ('F', 'Liquid pipeline design factor', 'dimensionless', 'Reviewed pipeline design basis'),
+    'T_temp': ('T', 'Gas pipeline temperature factor', 'dimensionless', 'Code table at design metal temperature or reviewed factor'),
+    'D_m': ('D', 'Tank diameter', 'm', 'Tank drawing or documented dimension'),
+    'H_m': ('H', 'Liquid height above course bottom', 'm', 'Design fill or hydrotest record, using the course datum'),
+    'G': ('G', 'Product specific gravity', 'dimensionless', 'Product or design record'),
+    'Sd_MPa': ('Sd', 'Product design allowable stress', 'MPa', 'Applicable plate material and product design case'),
+    'St_MPa': ('St', 'Hydrotest allowable stress', 'MPa', 'Applicable plate material and hydrotest case'),
+    'CA_mm': ('CA', 'Corrosion allowance', 'mm', 'Tank design record'),
+    't_initial_mm': ('t_initial', 'Initial thickness', 'mm', 'Initial reading at the same physical location'),
+    't_previous_mm': ('t_previous', 'Previous thickness', 'mm', 'Matched UT workbook cell'),
+    't_current_mm': ('t_current', 'Current thickness', 'mm', 'Current UT workbook cell'),
+    'elapsed_years': ('elapsed_years', 'Elapsed time', 'years', 'Derived from the two inspection dates'),
+    't_required_mm': ('t_required', 'Governing required thickness', 'mm', 'Reviewed governing component minimum'),
+    'approved_governing_CR_mm_per_year': ('CR', 'Adopted corrosion rate', 'mm/year', 'Reviewed history or documented adopted rate'),
+    't_pressure_mm': ('t_pressure', 'Pressure thickness', 'mm', 'Applicable pressure calculation'),
+    't_structural_mm': ('t_structural', 'Structural minimum', 'mm', 'Applicable code basis or engineering record'),
 }
 
 
@@ -48,6 +84,14 @@ FORMULAS={
  'B31_4_403_2_1':'P*D / (2*F*E*SMYS)',
  'B31_8_841_1_1':'P*D / (2*SMYS*F*E*T)',
 }
+
+def substitute_formula(check):
+    symbols = {INPUT_DETAILS[key][0]: key for key in REQUIRED.get(check['rule'], ())}
+    values = check.get('inputs', {})
+    return re.sub(r'\b[A-Za-z_]+\b',
+                  lambda match: str(values.get(symbols.get(match[0], match[0]), match[0])),
+                  check['formula'])
+
 
 def evaluate(rule, inputs):
     if rule not in REQUIRED: raise ValueError('Unsupported rule')

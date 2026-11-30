@@ -2,10 +2,10 @@
 from decimal import Decimal
 
 import json
-from pathlib import Path
+from evaluator.engineering.references import reference_data_path
 import re
 
-_DATA = json.loads((Path(__file__).parents[1] / 'data' / 'code_reference_values.json').read_text(encoding='utf-8'))
+_DATA = json.loads(reference_data_path('code_reference_values.json').read_text(encoding='utf-8'))
 if _DATA.get('schema_version') != 1:
     raise ValueError('Unsupported code reference database version.')
 
@@ -18,6 +18,13 @@ GAS_TEMPERATURE_REFERENCE = _reference('gas_temperature')
 TANK_NOMINAL_REFERENCE = _reference('tank_nominal')
 API570_UT_CAP_YEARS = {'1': '5', '2': '10', '3': '10'}
 API570_UT_POLICY_REFERENCE = 'API 570 fifth edition + Addendum 1, §6.3.3 and Table 1'
+
+
+def reviewed_catalog():
+    """Yield source-cited values for browsing in the Code Reference Library."""
+    for table in _DATA.get('reviewed_catalog', ()):
+        for condition, value in table['entries']:
+            yield table['code'], table['property'], condition, value, table['reference']
 
 
 def gas_temperature_factor(temperature_f):
@@ -50,6 +57,21 @@ def tank_nominal_minimum(diameter_m, position):
     if diameter_m < middle:
         return lower
     return upper if diameter_m <= high else highest
+
+
+def tank_nominal_bands():
+    """Display the packaged diameter and course rules used for the shell minimum."""
+    table = _DATA['tank_nominal']
+    low, middle, high = table['thresholds_m']
+    exception = table['least_diameter_exception_m']
+    least, lower, upper, highest = table['minimums_mm']
+    return (
+        (f'Diameter ≤ {exception} m, or diameter < {low} m on an upper course', least),
+        (f'{exception} m < diameter < {low} m on the lowest course', lower),
+        (f'{low} m ≤ diameter < {middle} m', lower),
+        (f'{middle} m ≤ diameter ≤ {high} m', upper),
+        (f'Diameter > {high} m', highest),
+    )
 
 GAS_SMYS_REFERENCE = _reference('gas_smys')
 GAS_5L_SMYS_PSI = _DATA['gas_smys']['values']

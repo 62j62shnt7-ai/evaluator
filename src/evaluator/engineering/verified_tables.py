@@ -32,8 +32,10 @@ class VerifiedTables:
     def __init__(self, data_dir: str | Path | None = None, code_dir: str | Path | None = None):
         self.data_dir = Path(data_dir) if data_dir else Path(__file__).parents[1] / "data"
         self.code_dir = Path(code_dir) if code_dir is not None else None
-        self._stresses = json.loads((self.data_dir / "material_stresses.json").read_text(encoding="utf-8"))
-        self._dimensions = json.loads((self.data_dir / "pipe_dimensions.json").read_text(encoding="utf-8"))
+        from evaluator.engineering.references import reference_data_path
+        data = (lambda name: self.data_dir / name) if data_dir else reference_data_path
+        self._stresses = json.loads(data("material_stresses.json").read_text(encoding="utf-8"))
+        self._dimensions = json.loads(data("pipe_dimensions.json").read_text(encoding="utf-8"))
         self._validate_rows()
 
     def _validate_rows(self) -> None:

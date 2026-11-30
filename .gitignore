@@ -30,3 +30,6 @@ ut-inspection-evaluator-code-only.zip
 *.sqlite3-journal
 /build/
 /dist/
+
+# Local licensed source-page index (never bundle)
+/src/evaluator/data/asme_source_catalog.json.gz

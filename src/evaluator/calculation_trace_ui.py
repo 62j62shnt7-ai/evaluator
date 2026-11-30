@@ -1,8 +1,8 @@
 """Read explanations exclusively from saved batch inputs and outputs."""
-import re
 from urllib.parse import urlencode
 
 from evaluator.desk_ui import shell
+from evaluator.engineering.draft import INPUT_DETAILS, substitute_formula
 from evaluator.workflow_ui import E
 
 _LABELS = {
@@ -10,23 +10,26 @@ _LABELS = {
     'VIII_UG32_ELLIP': '2:1 ellipsoidal head', 'VIII_UG32_TORI': 'Standard torispherical head',
 }
 
-_SYMBOL_FIELDS = {
-    'P': 'P_MPa', 'R': 'R_inside_mm', 'L': 'L_inside_crown_mm', 'E': 'E_joint',
-    'W': 'W_reduction', 'Y': 'Y_coefficient', 'SMYS': 'SMYS_MPa', 'T': 'T_temp',
+_PROFILE_LABELS = {
+    'material': 'Material specification and grade',
+    'temperature_F': 'Design metal temperature',
+    'P_psi': 'Design pressure',
+    'D_outside_in': 'Outside diameter',
+    'D_inside_in': 'Inside diameter',
+    'L_inside_crown_mm': 'Inside crown radius',
+    'nominal_thickness_mm': 'Nominal wall thickness',
+    'structural_minimum_mm': 'Structural minimum thickness',
+    'S_allow_psi': 'Allowable stress S',
+    'SMYS_psi': 'Specified minimum yield strength (SMYS)',
+    'nps': 'Nominal pipe size',
+    'schedule': 'Pipe schedule',
 }
 
-
-def _substitute(check):
-    rule = check['rule']
-    fields = dict(_SYMBOL_FIELDS)
-    fields['D'] = 'D_inside_mm' if rule.startswith('VIII_') else 'D_outside_mm'
-    fields['S'] = 'S_B313_MPa' if rule == 'B31_3_304_1_2' else 'S_allow_MPa'
-    if rule.startswith('B31_'):
-        fields['E'] = 'E_quality' if rule == 'B31_3_304_1_2' else 'E_weld'
-        fields['F'] = 'F_class' if rule == 'B31_8_841_1_1' else 'F_design'
-    values = check.get('inputs', {})
-    return re.sub(r'\b[A-Z]+\b', lambda m: str(values.get(fields.get(m[0]), m[0])), check['formula'])
-
+_ORIGIN_LABELS = {
+    'reference_derived': 'Reference lookup',
+    'manual_override': 'Manual input',
+    'assumption': 'Assumption',
+}
 
 def _table(headers, values):
     return ('<div class="scroll"><table><thead><tr>' +
@@ -55,9 +58,13 @@ def page(batch, row):
         if value.get('value') in (None, ''):
             continue
         origin = value.get('source_record') or value
+        source_hash = value.get('source_sha256')
         source = ' · '.join(str(item) for item in (
-            value.get('basis'), profile.get('sheet') if origin.get('cell') else None, origin.get('cell')) if item)
-        rows.append((key, value['value'], value.get('unit'), value.get('kind'), source))
+            value.get('basis'), profile.get('sheet') if origin.get('cell') else None, origin.get('cell'),
+            f'SHA-256 {source_hash}' if source_hash else None) if item)
+        kind = value.get('kind') or ''
+        rows.append((_PROFILE_LABELS.get(key, key.replace('_', ' ')), value['value'], value.get('unit'),
+                     _ORIGIN_LABELS.get(kind, kind.replace('_', ' ').capitalize()), source))
     body.append(_table(('Field','Value','Unit','Origin','Reference'), rows))
     normalized = trace.get('normalized_design', {})
     inputs = trace.get('design_inputs', {})
@@ -66,8 +73,9 @@ def page(batch, row):
         for key, value in inputs.items():
             evidence = normalized.get(key, {})
             source = evidence.get('reference') or evidence.get('basis') or (evidence.get('source') or {}).get('basis')
-            rows.append((key, value, source or 'See saved equipment inputs or component overrides'))
-        body.append(_table(('Formula input','Normalized value','Source'), rows))
+            symbol, label, unit, expected_source = INPUT_DETAILS.get(key, (key, key, '', 'Saved equipment inputs or component overrides'))
+            rows.append((symbol, label, value, unit, source or expected_source))
+        body.append(_table(('Symbol','Formula input','Normalized value','Unit','Source or expected record'), rows))
     body.append('</section><section><h2>Pressure thickness checks</h2>')
     checks = trace.get('pressure_checks', [])
     for check in checks:
@@ -77,7 +85,7 @@ def page(batch, row):
         body.append(f'<h3>{E(label)}{" · governs" if governs else ""}</h3>')
         body.append(f'<p><small>{E(check["source_reference"])}</small><br><code>{E(check["formula"])}</code></p>')
         if value is not None:
-            body.append(f'<p><code>{E(_substitute(check))} = {E(value)} mm</code></p>')
+            body.append(f'<p><code>{E(substitute_formula(check))} = {E(value)} mm</code></p>')
         else:
             body.append('<p>Withheld. ' + E('; '.join(check.get('issues', []))) + '</p>')
     pipe = row.get('row7')
@@ -98,7 +106,9 @@ def page(batch, row):
                     + (' (minimum zero in the simplified pipe workflow).</p>' if pipe else '.</p>'))
     structural = trace.get('overrides', {}).get('structural_minimum_mm')
     if structural not in (None, '') and row.get('pressure_thickness_mm') is not None and row.get('required_thickness_mm') is not None:
-        body.append(f'<p>Required thickness: max({E(row["pressure_thickness_mm"])} mm pressure thickness, '
+        allowance = trace['overrides'].get('allowance_mm') if row.get('rule') == 'B31_3_304_1_2' else None
+        addition = f' + {E(allowance)} mm mechanical allowance' if allowance else ''
+        body.append(f'<p>Required thickness: max({E(row["pressure_thickness_mm"])} mm pressure thickness{addition}, '
                     f'{E(structural)} mm structural minimum) = {E(row["required_thickness_mm"])} mm.</p>')
     from evaluator.engineering.batch_rules import pressure_psi
     output_trace = row.get('outputs', {}).get('trace', {})

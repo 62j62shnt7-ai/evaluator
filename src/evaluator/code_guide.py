@@ -1,9 +1,8 @@
 """Read-only onboarding for calculation methods and reference coverage."""
 from decimal import Decimal
 
-from evaluator.engineering.draft import FORMULAS, REFERENCES, evaluate
-from evaluator.engineering.reference_rules import GAS_5L_SMYS_PSI, GAS_SMYS_REFERENCE, GAS_TEMPERATURE_REFERENCE
-from evaluator.engineering.references import dimension, dimensions, material_stresses
+from evaluator.engineering.draft import FORMULAS, INPUT_DETAILS, REFERENCES, REQUIRED, evaluate
+from evaluator.engineering.references import b313_reference_factors, dimension, dimensions, material_stresses, supplementary_tables
 from evaluator.desk_ui import shell
 from evaluator.workflow_ui import E
 
@@ -11,7 +10,7 @@ from evaluator.workflow_ui import E
 GUIDES = (
     ('b313', 'ASME B31.3 · 2024', 'Straight process piping', (
         'Select the construction code and confirm the service boundary. The assigned-code calculation uses design pressure, outside diameter, allowable stress S, quality factor E, weld strength reduction factor W and coefficient Y.',
-        'Use NPS and schedule to retrieve outside diameter and nominal wall from API RP 574. The limited B31.3 lookup covers A106 Grade B pipe and A234 WPB fittings at exact supported temperatures. A fitting stress lookup does not make the straight-pipe equation applicable to a fitting.',
+        'Use NPS and schedule to retrieve outside diameter and nominal wall from API RP 574. The limited B31.3 lookup lists supported pipe and fitting grades below. The selected-sheet workspace defaults to 25 °C (77 °F) and allows an override. A fitting stress lookup does not make the straight-pipe equation applicable to a fitting.',
         'The assigned-code result is pressure thickness. A separately supplied structural minimum can govern required thickness. The workspace’s pipe calculation is a separate simplified workflow, with fixed E = 1, W = 1 and Y = 0.4 implicit in its pressure equation. Its forecast uses the selected wall-loss rate and its built-in interval policy.',
     ), ('B31_3_304_1_2',)),
     ('b314', 'ASME B31.4 · 2025', 'Straight liquid pipeline', (
@@ -24,8 +23,8 @@ GUIDES = (
     ), ('B31_8_841_1_1',)),
     ('vessel', 'ASME VIII-1 / II-D Metric · 2025', 'Vessel shell and heads', (
         'For a cylindrical shell, enter inside diameter, design pressure, allowable stress S and joint efficiency E. The app derives inside radius. It calculates both hoop and longitudinal thickness, and the larger thickness governs. For inverse pressure the lower result governs.',
-        'A 2:1 ellipsoidal head uses its inside diameter and its own equation. The engine also has a standard torispherical candidate that needs the inside crown radius. The main input editor currently supports the shell and 2:1 head paths.',
-        'The embedded vessel lookup covers SA-516 Grade 70 plate at the exact points below. Confirm product form, metal temperature, edition and applicability of the cited notes. Other grades, forms or temperatures need a reviewed stress value.',
+        'A 2:1 ellipsoidal head uses its inside diameter and its own equation. For a standard torispherical head, enter the inside crown radius from the head drawing. The Inspection grid supports both head paths.',
+        'The embedded vessel lookup lists supported grades, forms, and temperature points below. Confirm product form, metal temperature, edition and applicability of the cited notes. Other grades, forms or temperatures need a reviewed stress value.',
     ), ('VIII_UG27_HOOP', 'VIII_UG27_LONG', 'VIII_UG32_ELLIP', 'VIII_UG32_TORI')),
     ('history', 'API 570 / API 510', 'Inspection history and remaining life', (
         'Match the previous and current UT values by physical measurement location. The app keeps the source cells and inspection dates. Observed corrosion rate uses the thickness change divided by elapsed time. If wall loss is zero or readings increase, review the cause and rate basis before forecasting.',
@@ -60,22 +59,120 @@ def _number(value):
     return format(Decimal(str(value)), '.2f')
 
 
-def _lookup_table():
-    rows = sorted(material_stresses(), key=lambda r: (r['code_family'], r['material'], Decimal(r['temperature_F'])))
+def _filterable_table(table_id, columns, rows, filters):
+    controls = ''.join(f'<label>{E(label)}<select name="{E(key)}"><option value="">All</option></select></label>'
+                       for key, label in filters)
     body = []
-    for row in rows:
-        stress = _number(row['S_allow_psi']) + ' psi'
+    for facets, values in rows:
+        attributes = ''.join(f' data-{key}="{E(value)}"' for key, value in facets.items())
+        cells = ''.join(f'<td>{E(value)}</td>' for value in values)
+        body.append(f'<tr{attributes}>{cells}</tr>')
+    headers = ''.join(f'<th scope="col">{E(label)}</th>' for label in columns)
+    return (f'<div class="reference-filters" data-table="{E(table_id)}" hidden>'
+            '<label>Search entries<input type="search"></label>' + controls + '<p role="status"></p></div>'
+            f'<div class="scroll dimension-scroll"><table id="{E(table_id)}"><thead><tr>{headers}</tr></thead>'
+            '<tbody>' + ''.join(body) + '</tbody></table></div>')
+
+
+def _lookup_table():
+    rows = []
+    for row in sorted(material_stresses(), key=lambda r: (r['code_family'], r['material'], Decimal(r['temperature_F']))):
+        edition = f"{row['code_family']} {row['code_edition']}"
+        value = _number(row['S_allow_psi']) + ' psi'
         if row.get('S_allow_MPa'):
-            stress += ' / ' + row['S_allow_MPa'] + ' MPa'
+            value += ' / ' + row['S_allow_MPa'] + ' MPa'
         temperature = row['temperature_F'].removesuffix('.0') + ' °F'
         if row.get('temperature_C'):
             temperature += ' / ' + row['temperature_C'] + ' °C'
-        cells = [row['code_family'] + ' ' + row['code_edition'], row['material'], row['product_form'],
-                 temperature, stress, row['reference']]
-        body.append('<tr>' + ''.join(f'<td>{E(cell)}</td>' for cell in cells) + '</tr>')
-    return ('<div class="scroll"><table><thead><tr><th>Code</th><th>Material</th><th>Product</th>'
-            '<th>Metal temperature</th><th>Allowable stress S</th><th>Source</th></tr></thead>'
-            '<tbody>' + ''.join(body) + '</tbody></table></div>')
+        notes = list(row.get('notes', []))
+        if row.get('minimum_thickness_exclusive_mm') is not None:
+            notes.append(f"Section thickness > {row['minimum_thickness_exclusive_mm']} mm")
+        if row.get('maximum_thickness_mm') is not None:
+            notes.append(f"Section thickness ≤ {row['maximum_thickness_mm']} mm")
+        if row.get('material_condition_record_required'):
+            notes.append('Material condition record required')
+        rows.append((dict(code=edition, material=row['material'], product=row['product_form'], temperature=temperature),
+                     (edition, row['material'], row['product_form'], temperature, value,
+                      ' · '.join(notes), row['reference'])))
+    return _filterable_table(
+        'materials-reference-table',
+        ('Code edition', 'Material', 'Product form', 'Table temperature', 'Allowable stress S', 'Applicability and notes', 'Source'),
+        rows, (('code', 'Code edition'), ('material', 'Material'), ('product', 'Product form'), ('temperature', 'Table temperature')),
+    )
+
+
+def _related_reference_database():
+    from evaluator.code_sample_ui import GAS_TEST_FACTORS
+    from evaluator.engineering import reference_rules as rules
+    from evaluator.engineering.structural_reference import structural_tables
+
+    rows = []
+
+    def add(code, category, entry, value, reference):
+        rows.append((dict(code=code, category=category), (code, category, entry, value, reference)))
+
+    gas = 'ASME B31.8-2025'
+    for grade, strength in rules.GAS_5L_SMYS_PSI.items():
+        forms = ', '.join(rules.GAS_5L_GRADE_FORMS[grade])
+        add(gas, 'SMYS', f'API 5L {grade} · {forms}', f'{strength:,} psi', rules.GAS_SMYS_REFERENCE['reference'])
+    for location, factor in rules.GAS_BASIC_CLASS_F.items():
+        add(gas, 'Basic design factor F', f'Class {location}', factor, rules.GAS_CLASS_REFERENCE['reference'])
+    for point in (250, 300, 350, 400, 450):
+        temperature = f'≤ {point} °F' if point == 250 else f'{point} °F'
+        add(gas, 'Temperature factor T', temperature, rules.gas_temperature_factor(point), rules.GAS_TEMPERATURE_REFERENCE['reference'])
+
+    for basis, factor in GAS_TEST_FACTORS.items():
+        test = {'furnace': 'Mill test · furnace butt-welded', 'mill': 'Mill test · other pipe',
+                'retest': 'Eligible retest · other pipe'}[basis]
+        add(gas, 'Test pressure multiplier', test, factor, 'ASME B31.8-2025 §841.1.3')
+
+    liquid = 'ASME B31.4-2025'
+    for grade, (strength, line) in rules.LIQUID_PIPE_SMYS.items():
+        add(liquid, 'SMYS', grade, f'{int(strength):,} psi', f'{rules.LIQUID_PIPE_SMYS_REFERENCE}, line {line}')
+    for entry, factor in rules.LIQUID_WELD_FACTORS.items():
+        add(liquid, 'Weld factor E', entry, factor, rules.LIQUID_WELD_REFERENCE['reference'])
+
+    process = 'ASME B31.3-2024'
+    labels = {'E_quality': 'Quality factor E', 'W_reduction': 'Weld reduction factor W', 'Y_coefficient': 'Coefficient Y'}
+    materials = {(row['material'], row['product_form']) for row in material_stresses() if row['code_family'] == 'ASME B31.3'}
+    for material, product in sorted(materials):
+        geometry = 'straight_pipe' if product == 'pipe' else 'elbow'
+        for key, (value, reference) in b313_reference_factors(material, geometry, 'ASME B31.3', '2024', '77').items():
+            add(process, labels[key], f'{material} · {product} · ambient', value, reference)
+
+    for cls, cap in rules.API570_UT_CAP_YEARS.items():
+        add('API 570 5th edition', 'Routine UT interval cap', f'Class {cls}', f'{cap} years', rules.API570_UT_POLICY_REFERENCE)
+    for table in structural_tables():
+        for size, cells in table['cells'].items():
+            for cls, wall in cells.items():
+                if wall is not None:
+                    add('API RP 574 5th edition', 'Structural wall example',
+                        f"{table['material']} · {table['temperature']} °F · NPS {size} · Class {cls}",
+                        f'{wall} mm', table['reference'])
+    for condition, thickness in rules.BOTTOM_DESIGN_MIN_MM.items():
+        add('API 653 5th edition', 'Bottom wall minimum', condition.replace('_', ' ').capitalize(),
+            f'{thickness} mm', rules.BOTTOM_DESIGN_REFERENCE)
+    for dense, table in supplementary_tables()['annular'].items():
+        code = 'API 650 14th edition' if dense == '1' else 'API 653 5th edition'
+        source = f"{table['name']} · PDF p. {table['page']}"
+        for bound, cells in zip(table['rows'], table['cells'], strict=True):
+            for stress, wall in zip(table['columns'], cells, strict=True):
+                shell_band = f'≤ {bound} mm' if bound is not None else 'Highest shell thickness band'
+                stress_band = f'{"≤" if dense == "1" else "<"} {stress} MPa'
+                add(code, 'Annular wall minimum', f'Shell table bound {shell_band} · stress table bound {stress_band}',
+                    f'{wall} mm', source)
+    for condition, wall in rules.tank_nominal_bands():
+        add('API 650 14th edition', 'Nominal shell minimum', condition, f'{wall} mm',
+            rules.TANK_NOMINAL_REFERENCE['reference'])
+
+    for item in rules.reviewed_catalog():
+        add(*item)
+
+    return ('<section id="reference-values"><h2>Code reference database</h2>'
+            '<p>Browse the packaged strengths, factors, interval limits and thickness tables used by the app. '
+            'Conflicting values are flagged. Confirm the cited table notes, scope and equipment inputs before adopting a value.</p>'
+            + _filterable_table('related-reference-table', ('Code', 'Property', 'Applies to', 'Value', 'Source'),
+                                rows, (('code', 'Code'), ('category', 'Property'))) + '</section>')
 
 
 def _dimension_library():
@@ -138,21 +235,17 @@ def _pipeline_corrosion_form(submitted):
 
 def page(sample='', submitted=None):
     from evaluator.code_sample_ui import panel
-    from evaluator.engineering.reference_rules import (
-        LIQUID_PIPE_SMYS, LIQUID_PIPE_SMYS_REFERENCE, LIQUID_WELD_FACTORS, LIQUID_WELD_REFERENCE,
-    )
-
     nav = ' '.join(f'<a class="pill" href="#{key}">{E(title)}</a>' for key, title, *_ in GUIDES)
     parts = [
         '<h1>Codes &amp; Calculations</h1><p>Learn which method applies, where each input comes from, and how to read the result.</p>',
         '<nav class="pills" aria-label="Code library sections">'
         '<a class="pill" href="#sample-calculator">Calculator</a>'
         '<a class="pill" href="#lookups">Materials library</a>'
+        '<a class="pill" href="/codes/source-tables">ASME source tables</a>'
         '<a class="pill" href="#pipe-dimensions">Pipe dimensions library</a>'
-        '<a class="pill" href="#liquid-lookups">Liquid pipeline reference values</a>'
-        '<a class="pill" href="#gas-lookups">Gas pipeline reference values</a>'
+        '<a class="pill" href="#reference-values">Code reference database</a>'
         '<a class="pill" href="/tanks">API 653 tank calculators</a></nav>',
-        panel(sample, submitted),
+        panel() if sample == 'B31G_MODIFIED' else panel(sample, submitted),
         '<section><h2>Start with your report</h2><ol>'
         '<li>Import Excel and check the matched previous and current thicknesses, dates and locations.</li>'
         '<li>Assign the governing code, edition, component geometry and source evidence.</li>'
@@ -178,7 +271,11 @@ def page(sample='', submitted=None):
             parts.append('<h3>Equations used</h3><dl>')
             for rule in rules:
                 parts.append(f'<dt><strong>{E(RULE_LABELS.get(rule, "Pressure thickness"))}</strong></dt>'
-                             f'<dd><code>{E(FORMULAS[rule])}</code><br><small>{E(REFERENCES[rule])}</small></dd>')
+                             f'<dd><code>{E(FORMULAS[rule])}</code><br><small>{E(REFERENCES[rule])}</small><ul>')
+                for key in REQUIRED[rule]:
+                    symbol, meaning, unit, source = INPUT_DETAILS[key]
+                    parts.append(f'<li><strong>{E(symbol)}</strong> · {E(meaning)} ({E(unit)}) · {E(source)}</li>')
+                parts.append('</ul></dd>')
             parts.append('</dl>')
         parts.append('</section>')
 
@@ -202,27 +299,13 @@ def page(sample='', submitted=None):
         'In the tank equations, D and H are in metres, G is specific gravity, and CA is corrosion allowance in mm. '
         'E, W, Y, F and T are the method-specific factors described in each code section.</p></section>',
         '<section id="lookups"><h2>Materials library</h2>'
-        '<p>Allowable stress S is matched to the exact code edition, material, product form and listed temperature. '
-        'Confirm table notes and the actual equipment inputs before use. Pipeline SMYS is a different property.</p>' + _lookup_table() + '</section>',
+        '<p>Allowable stress S uses the applicable code edition, material and product form. B31.3 uses its up-to-100 °F column for ambient service and allows interpolation between tabulated points. II-D uses the applicable not-exceeding temperature column. '
+        'Confirm table notes and the actual equipment inputs before use. Pipeline SMYS is a different property.</p>'
+        '<p><a href="/codes/source-tables">Browse ASME Appendix A and BPVC II-D source tables</a> for additional materials, temperatures and notes.</p>'
+        + _lookup_table() + '</section>',
         _dimension_library(),
+        _related_reference_database(),
         '<section><h2>Coverage boundaries</h2><p>System MAOP/MOP and whole-tank approval are outside the current calculation paths. A production flowline needs its construction code assigned from records.</p></section>',
     ])
-    weld_rows = ''.join(f'<tr><td>{E(spec)}</td><td>{E(factor)}</td></tr>'
-                        for spec, factor in LIQUID_WELD_FACTORS.items())
-    strengths = ', '.join(f'{grade}: {int(psi):,} psi (line {line})'
-                          for grade, (psi, line) in LIQUID_PIPE_SMYS.items())
-    parts.append('<section id="liquid-lookups"><h2>Liquid pipeline material and weld references</h2>'
-                 '<p>Confirm pipe specification, grade and SMYS against the material record. '
-                 'For other grades, enter the reviewed SMYS manually.</p>'
-                 f'<p>Sample SMYS options: {E(strengths)}. {E(LIQUID_PIPE_SMYS_REFERENCE)}.</p>'
-                 f'<p>{E(LIQUID_WELD_REFERENCE["reference"])}</p>'
-                 '<div class="scroll"><table><thead><tr><th>Pipe specification and manufacture</th>'
-                 '<th>Weld factor E</th></tr></thead><tbody>' + weld_rows + '</tbody></table></div></section>')
-    gas_values = ', '.join(f'{grade}: {value:,} psi' for grade, value in GAS_5L_SMYS_PSI.items())
-    parts.append('<section id="gas-lookups"><h2>Gas pipeline reference inputs</h2>'
-                 f'<p>API 5L SMYS for listed manufacturing types: {E(gas_values)}.</p>'
-                 f'<p><small>{E(GAS_SMYS_REFERENCE["reference"])}</small></p>'
-                 '<p>Temperature factor uses the supplied table through 450 °F, including interpolation between entries.</p>'
-                 f'<p><small>{E(GAS_TEMPERATURE_REFERENCE["reference"])}</small></p></section>')
     parts.append(_pipeline_corrosion_form(submitted))
     return shell('Code reference library', ''.join(parts), active='/codes')

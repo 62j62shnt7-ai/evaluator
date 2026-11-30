@@ -51,7 +51,7 @@ def test_import_matches_size_and_inline_identity_is_undoable(tmp_path):
     assert next(r for r in workspace.state(cid)['workspace']['rows'] if r['id']==row['id'])['previous_id']
     workspace.rematch(cid,service.workflow.revision(),row['id'],{'component':'elbow'})
     corrected=next(r for r in workspace.state(cid)['workspace']['rows'] if r['id']==row['id'])
-    assert corrected['material']=='A234 WPB'
+    assert corrected['material'] == row['material']
     assert not any('Component type unclear' in flag for flag in corrected['match_flags'])
     before=service.workflow._selection(*service.workflow.comparison(cid)['baseline'])
     after=service.workflow._selection(*service.workflow.comparison(cid)['current_selection'])

@@ -1,4 +1,3 @@
-from collections import Counter
 """Single-sheet intake and batch workspace over the existing audited services."""
 from collections import Counter
 from copy import deepcopy
@@ -10,10 +9,10 @@ import re
 import uuid
 
 from evaluator.batch import PROFILE_FIELDS, PROFILE_TEXT, NUMERIC_OVERRIDES, TEXT_OVERRIDES, _value
-from evaluator.engineering.references import dimensions, dimension, material_stresses, material_stress, material_token
+from evaluator.engineering.references import AMBIENT_TEMPERATURE_BASIS, AMBIENT_TEMPERATURE_F, dimensions, dimension, material_stresses, material_token
 from evaluator.quick_workflow import import_single_dated_sheet, match_single_sheet, single_sheet_campaigns, local_actor
 from evaluator.storage.database import connection
-from evaluator.workflow import _LOCK
+from evaluator.workflow import _LOCK, ProjectRevisionConflict
 
 CONFIG_FIELDS=PROFILE_FIELDS|PROFILE_TEXT|NUMERIC_OVERRIDES|{'rule','dimension_reference','material_reference','source_config_reference'}
 
@@ -143,6 +142,12 @@ def _nearby_pipe_evidence(row, key, profiles, ut, ut_cells, correction):
                            ut_source=f"{profile['sheet']}!{field['cell']}", historical_date=date)
 
 
+class WorksheetRevisionConflict(ValueError):
+    def __init__(self, revision):
+        super().__init__('The project changed. Refresh before opening the sheet.')
+        self.revision = revision
+
+
 class Workspace:
     def __init__(self, service):
         self.service=service
@@ -154,19 +159,37 @@ class Workspace:
     def open_sheet(self, source_id, sheet, revision, previous='', current='', *, ut_only=False, straight_pipe_fitting_screen=False):
         with _LOCK, connection(self.service.repository.path) as db:
             if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
-            if int(revision) != self.flow.revision():
-                raise ValueError('The project changed. Refresh before opening the sheet.')
+            current_revision = self.flow.revision()
+            if int(revision) != current_revision:
+                raise WorksheetRevisionConflict(current_revision)
             inventory = self.service.inventory_for(source_id)
             if not inventory or sheet not in {entry['name'] for entry in inventory['sheets']}:
                 raise ValueError('Choose a worksheet from the selected workbook.')
-            if self.service.imported_sheet(source_id, sheet) is None:
+            from evaluator.quick_workflow import single_sheet_campaigns
+            campaigns = single_sheet_campaigns(self.service, source_id, sheet)
+            if not campaigns:
                 campaigns = import_single_dated_sheet(self.service, source_id, sheet, revision)
-            else:
-                from evaluator.quick_workflow import single_sheet_campaigns
-                campaigns = single_sheet_campaigns(self.service, source_id, sheet)
             dated=[c for c in campaigns if c['date_rank']]
-            if len(dated)<2:
-                return dict(comparison_id=None,campaigns=campaigns,message='Whole sheet preserved. Two dated measured campaigns were not found; choose another sheet or use detailed date-resolution tools.')
+            if len(dated) < 2:
+                if dated:
+                    outcome = 'single_campaign'
+                    message = ('Only one dated UT campaign was found. Use Find readings or compare inspection campaigns '
+                               'to pair it with a different dated sheet.')
+                else:
+                    outcome = 'unresolved_dates' if campaigns else 'no_dated_campaigns'
+                    status = db.execute('SELECT reason FROM workbook_sheets WHERE source_id=? AND sheet_name=?',
+                                        (source_id, sheet)).fetchone()
+                    detail = (status[0].split('; ', 1)[0] if status and status[0] else '').strip()
+                    message = (
+                        'UT readings were found, but their inspection dates are not resolved. '
+                        'The app won’t guess dates from the sheet name. Choose another dated worksheet for now.'
+                        if campaigns else
+                        'No dated UT readings were recognized. If this sheet contains readings, '
+                        'map the UT table manually or select a different worksheet.'
+                    )
+                    if detail:
+                        message = detail.rstrip('.') + '. ' + message
+                return dict(comparison_id=None, campaigns=campaigns, sheet_outcome=outcome, message=message)
             current=current or dated[-1]['campaign']
             chosen = next((campaign for campaign in dated if campaign['campaign'] == current), None)
             if chosen is None:
@@ -207,7 +230,7 @@ class Workspace:
                 db.execute('UPDATE wf_comparisons SET payload=? WHERE id=?', (json.dumps(comp), comp['id']))
             else:
                 self.service.batch.prepare(comp['id'],self.flow.revision())
-            return dict(comparison_id=comp['id'],campaigns=campaigns,message='Latest measured campaign selected with previous measurements chosen per location. Review assignments and physical continuity before evaluating.')
+            return dict(comparison_id=comp['id'],campaigns=campaigns,message='Latest measured campaign opened. Same-row UT pairs are used automatically; review other matches and engineering inputs.')
 
     def restrict_to_ut(self, cid, revision):
         comp = self.flow.comparison(cid)
@@ -238,6 +261,90 @@ class Workspace:
         finally:wb.close()
         if not candidates:return dict(comparison_id=None,message='No supported sheet with two dated measured campaigns detected. Choose a sheet below; original evidence is preserved.')
         return self.open_sheet(source_id,max(candidates)[2],revision)
+
+    def scan_workbook(self, source_id):
+        from openpyxl import load_workbook
+        from evaluator.importing.detect import extract
+        from collections import defaultdict
+        source = next((r for r in self.service.repository.sources() if r.sha256 == source_id), None)
+        if source is None:
+            raise ValueError('Choose an imported workbook.')
+        approved_dates = {}
+        with connection(self.service.repository.path) as db:
+            for sheet, campaign, when in db.execute(
+                    'SELECT sheet_name,campaign,chosen_date FROM campaign_dates WHERE source_id=?', (source_id,)):
+                approved_dates[sheet, campaign] = when
+        book = load_workbook(source.stored_path, data_only=False, keep_links=False)
+        try:
+            overview = []
+            for sheet in book:
+                snapshot = self.service.imported_sheet(source_id, sheet.title) or {}
+                if snapshot.get('manual_mapping'):
+                    from evaluator.importing.generic_ut import mapped
+                    extracted = mapped(sheet, source_id, snapshot['manual_mapping'])
+                else:
+                    extracted = extract(source.stored_path, sheet.title, workbook=book, source_hash=source_id)
+                groups = defaultdict(list)
+                for reading in extracted.observations:
+                    groups[reading.campaign_label].append(reading)
+                campaigns = []
+                for label, records in groups.items():
+                    dates = {record.inspection_date for record in records}
+                    when = approved_dates.get((sheet.title, label))
+                    if when is None and len(dates) == 1 and None not in dates:
+                        when = next(iter(dates))
+                    campaigns.append(dict(campaign=label, date=when, count=len(records)))
+                overview.append(dict(sheet=sheet.title, visibility=sheet.sheet_state,
+                    readings=len(extracted.observations), campaigns=campaigns,
+                    notices=list(extracted.unresolved[:10])))
+            return overview
+        finally:
+            book.close()
+
+    def compare_sheets(self, source_id, revision, previous, current, *, previous_source_id=None, straight_pipe_fitting_screen=False):
+        from evaluator.inspection_time import elapsed_days
+        old_source = source_id if previous_source_id is None else previous_source_id
+        if any(not isinstance(choice, list) or len(choice) != 2
+               or any(not isinstance(value, str) or not value.strip() for value in choice)
+               for choice in (previous, current)):
+            raise ValueError('Choose two dated worksheet campaigns.')
+        if old_source == source_id and previous[0] == current[0]:
+            raise ValueError('For one worksheet use Open sheet. Otherwise choose distinct worksheets or workbooks.')
+        sources = {record['source_id']: record['file_name'] for record in self.service.sources()}
+        selected = [(old_source, *previous), (source_id, *current)]
+        with _LOCK, connection(self.service.repository.path) as db:
+            if not db.in_transaction: db.execute('BEGIN IMMEDIATE')
+            if int(revision) != self.flow.revision():
+                raise ValueError('Workspace changed. Scan the workbooks again.')
+            campaigns = []
+            for source, sheet, choice in selected:
+                inventory = self.service.inventory_for(source) if source in sources else None
+                if sheet not in {entry['name'] for entry in (inventory or {}).get('sheets', [])}:
+                    raise ValueError('Each sheet must belong to its selected imported workbook.')
+                if not self.service.imported_sheet(source, sheet):
+                    import_single_dated_sheet(self.service, source, sheet, self.flow.revision())
+                campaign = next((entry for entry in single_sheet_campaigns(self.service, source, sheet)
+                                 if entry['campaign'] == choice), None)
+                if not campaign:
+                    raise ValueError(f'{sheet}: select a measured campaign before comparing.')
+                dates = {rec['inspection_date'] for rec in self.flow._selection(source, sheet, choice)}
+                if len(dates) != 1 or None in dates:
+                    raise ValueError(f'{sheet}: confirm one measured or reviewed date for this campaign before comparing.')
+                campaigns.append(next(iter(dates)))
+            try:
+                if elapsed_days(campaigns[0], campaigns[1], '365') <= 0:
+                    raise ValueError()
+            except (ValueError, TypeError) as exc:
+                raise ValueError('Choose a previous campaign earlier than the current, with comparable date precision.') from exc
+            # The normalized scope/point is only a candidate, even if both books use identical labels.
+            comp = self.flow.compare(*selected[0], *selected[1], sources[source_id],
+                'Continuity not yet confirmed', False, local_actor(),
+                'Explicit workbook, worksheet and campaign selection; physical continuity unconfirmed',
+                expected_revision=self.flow.revision())
+            comp.update(selected_ut_only=True, cross_sheet=True, straight_pipe_fitting_screen=straight_pipe_fitting_screen is True)
+            db.execute('UPDATE wf_comparisons SET payload=? WHERE id=?', (json.dumps(comp), comp['id']))
+        return dict(comparison_id=comp['id'],
+                    message='Campaigns compared. Review and confirm physical matches before using historical rates.')
 
     def templates(self):
         with connection(self.service.repository.path) as db:
@@ -277,9 +384,10 @@ class Workspace:
             from evaluator.engineering.reference_rules import GAS_5L_SMYS_PSI, LIQUID_PIPE_SMYS
             base['codes_by_asset'] = {asset: sorted(codes) for asset, codes in CODES_BY_ASSET.items()}
             base['default_code_editions'] = DEFAULT_EDITIONS
+            base['ambient_temperature'] = {'value_F': AMBIENT_TEMPERATURE_F, 'label': AMBIENT_TEMPERATURE_BASIS}
             base['gas_pipe_grades'] = list(GAS_5L_SMYS_PSI)
             base['liquid_pipe_grades'] = list(LIQUID_PIPE_SMYS)
-            base.update(sources=self.sources(),comparisons=[dict(id=c['id'],asset=c['asset'],sheet=c['current_selection'][1]) for c in comparisons],templates=self.templates(),dimensions=dimensions(),material_stresses=material_stresses(),reference_gaps=['Offline stress lookup uses reviewed exact entries by code, edition, grade, form and temperature. Some rows also require thickness and material-condition evidence.'])
+            base.update(sources=self.sources(),comparisons=[dict(id=c['id'],asset=c['asset'],sheet=c['current_selection'][1]) for c in comparisons],templates=self.templates(),dimensions=dimensions(),material_stresses=material_stresses(),reference_gaps=['Offline stress lookup uses reviewed code, edition, grade, form and temperature entries, including supported ambient table columns. Some rows also require thickness and material-condition evidence.'])
             from evaluator.project_cleanup import latest_backup
             base['cleanup_backup_available']=latest_backup(self.service) is not None
         if not cid:return dict(base,workspace=None)
@@ -334,10 +442,10 @@ class Workspace:
             if entry:
                 row['qualification_prefill'] = {field: entry[field] for field in FITTING_QUALIFICATION_FIELDS}
         previous=self.flow._selection(*comp['baseline'])
-        previous_choices=[dict(id=r['observation_id'],identity=self.flow.match_identity(r),cell=r['cell'],date=r['inspection_date'],value=r.get('effective_value',r['raw_value'])) for r in previous if r.get('review_status')!='excluded']
+        previous_choices=[dict(id=r['observation_id'],identity=self.flow.match_identity(r),source_id=r['source_id'],sheet=r['sheet_name'],cell=r['cell'],date=r['inspection_date'],value=r.get('effective_value',r['raw_value'])) for r in previous if r.get('review_status')!='excluded']
         previous_by_section={}
         for choice in previous_choices:previous_by_section.setdefault(choice['identity']['section'],[]).append(choice)
-        from evaluator.importing.ut_defaults import UTTableIndex, defaults as ut_defaults
+        from evaluator.importing.ut_defaults import UTTableIndex, defaults as ut_defaults, literal_material
         from evaluator.engineering.records import identity as profile_identity
 
         ut_sheet = UTTableIndex(self.service.imported_sheet(*comp['current_selection'][:2]) or {})
@@ -374,9 +482,10 @@ class Workspace:
             for field in ('nps', 'schedule', 'nominal_thickness_mm'):
                 if field in ut and field not in settings.get(oid, {}):
                     row[field] = ut[field]
-            if not comp.get('selected_ut_only') and 'material' in source_cells and 'material' not in settings.get(oid, {}):
-                row['ut_material'] = {'value': ut['material'], 'cell': f"{row['current_sheet']}!{source_cells['material']}"}
-                row['material'] = ut['material']
+            grade = literal_material(ut_sheet, row['current_cell'])
+            if grade and 'material' not in settings.get(oid, {}):
+                row['ut_material'] = {'value': grade['value'], 'cell': f"{row['current_sheet']}!{grade['cell']}"}
+                row['material'] = row.get('material') or grade['value']
             correction = settings.get(oid, {}).get('workbook_code_correction_reference')
             review = row.get('workbook_review')
             if review and not review['eligible'] and row['routing']['status'] == 'ROUTE_SELECTED':
@@ -464,6 +573,7 @@ class Workspace:
             if row['geometry']=='unknown':row['match_flags'].append('Component type unclear; choose pipe or fitting')
             if not row['previous_id']:row['match_flags'].append('No unique previous reading; review identity or choose a previous reading')
             elif row['previous_id']:
+                if not row.get('history_confirmed'):row['match_flags'].append('Proposed pair: confirm physical continuity before using its corrosion rate')
                 prior=next((r for r in previous if r['observation_id']==row['previous_id']),None)
                 if prior and self.flow._key(prior)!=self.flow._key(readings[row['current_id']]):row['match_flags'].append('Manually selected previous reading has different identity fields; review the assignment')
             if row['match_flags'] or row['routing'].get('status')!='ROUTE_SELECTED':row['attention']=True
@@ -478,7 +588,8 @@ class Workspace:
         campaigns=single_sheet_campaigns(self.service,*comp['current_selection'][:2])
         if comp.get('baseline_per_location'):campaigns.append(dict(campaign=comp['baseline'][2],label=comp['baseline_label'],count=len(self.flow._selection(*comp['baseline'])),date_rank=''))
         if partial:return dict(revision=base['revision'],workspace=dict(rows=rows))
-        return dict(base,workspace=dict(comparison=comp,profile_sheet=preview['profile_sheet'],profile_sheets=preview['sheets'],campaigns=campaigns,rows=rows,previous_choices_by_section=previous_by_section,catalog=list(catalog.values()),assignment_choices=[dict(id=p['id'],label=f"{p['section']} / {p['component']} / {p['point']} · {_value(p,'D_outside_in')} in OD · row {p['row']}") for p in profiles],settings=config,counts=dict(locations=sum(bool(r['current_id']) for r in rows),review=sum(r['attention'] for r in rows),below=sum('BELOW_OR_AT_REQUIRED_THICKNESS' in r['issues'] for r in rows),life=sum(r['remaining_life_years'] is not None for r in rows)),results=self.service.batch.latest_result(cid, preview['profile_sheet'])))
+        from evaluator.history_coverage import coverage
+        return dict(base,workspace=dict(coverage=coverage(comp),comparison=comp,profile_sheet=preview['profile_sheet'],profile_sheets=preview['sheets'],campaigns=campaigns,rows=rows,previous_choices_by_section=previous_by_section,catalog=list(catalog.values()),assignment_choices=[dict(id=p['id'],label=f"{p['section']} / {p['component']} / {p['point']} · {_value(p,'D_outside_in')} in OD · row {p['row']}") for p in profiles],settings=config,counts=dict(locations=sum(bool(r['current_id']) for r in rows),review=sum(r['attention'] for r in rows),below=sum('BELOW_OR_AT_REQUIRED_THICKNESS' in r['issues'] for r in rows),life=sum(r['remaining_life_years'] is not None for r in rows)),results=self.service.batch.latest_result(cid, preview['profile_sheet'])))
 
     def apply(self, cid, revision, ids, values=None, template_id=None, dimension_key=None, sheet=None, clear=False, fill_missing=False):
         values=dict(values or {})
@@ -507,11 +618,6 @@ class Workspace:
             if dimension_key:
                 d=dimension(*dimension_key)
                 values.update(nps=d['nps'],schedule=d['schedule'],D_outside_in=d['od_in'],nominal_thickness_mm=d['nominal_mm'],dimension_reference=f"{d['reference']}; PDF page {d['pdf_page']}; SHA256 {d['source_sha256']}")
-            stress=material_stress(values.get('material'),values.get('geometry'),values.get('code_family'),values.get('code_edition'),values.get('temperature_F'),values.get('product_form'),
-                                 material_thickness_mm=values.get('material_thickness_mm'),
-                                 material_condition_reference=values.get('material_condition_reference'))
-            if stress and 'S_allow_psi' not in values:
-                values.update(S_allow_psi=stress['S_allow_psi'],material_reference=stress['reference']+'; SHA256 '+stress['source_sha256'])
             if clear:
                 preview=self.service.batch.preview(cid,sheet)
                 valid={r['current_id'] for r in preview['rows'] if r['current_id']}
@@ -522,6 +628,9 @@ class Workspace:
                     tx.execute('INSERT OR REPLACE INTO wf_batch_settings VALUES(?,?)',(cid,json.dumps(config)))
                     self.service.batch._stale(tx,cid)
             else:
+                manual_property = any(values.get(key) not in ('', None) for key in ('S_allow_psi', 'SMYS_psi'))
+                if manual_property and not str(values.get('material_reference') or '').strip():
+                    raise ValueError('Enter the reviewed source for manual allowable stress or SMYS.')
                 if values.get('allow_increase')=='yes':
                     existing=self.service.batch.settings(cid).get('row_overrides',{})
                     if not values.get('review_note','').strip():raise ValueError('Document a review basis for an increasing-reading rate override')
@@ -533,11 +642,31 @@ class Workspace:
                 if fill_missing:
                     current={r['current_id']:r for r in self.state(cid,sheet)['workspace']['rows']}
                     if not ids or not set(ids)<=set(current):raise ValueError('Choose existing current locations')
-                    aliases=dict(P_psi='pd_psi',D_outside_in='od_in',nominal_thickness_mm='nominal_mm',structural_minimum_mm='structural_mm',adopted_rate_mm_year='selected_cr',material='material',S_allow_psi='s_allow_psi')
+                    aliases=dict(P_psi='pd_psi',D_outside_in='od_in',nominal_thickness_mm='nominal_mm',structural_minimum_mm='structural_mm',adopted_rate_mm_year='selected_cr',material='material')
                     per_row={}
                     for oid in ids:
-                        row=current[oid];inputs=row.get('input_trace',{}).get('inputs',{})
-                        missing={k:v for k,v in values.items() if (inputs.get(aliases[k]) if k in aliases else (row.get('geometry') if k=='geometry' else row.get(k, row.get('input_trace', {}).get('overrides', {}).get(k, _value(row['profile'] or {}, k))))) in (None,'','unknown') or (k=='S_allow_psi' and row.get('input_trace',{}).get('inputs',{}).get('s_allow_psi')!=v)}
+                        row = current[oid]
+                        trace = row.get('input_trace', {})
+                        inputs = trace.get('inputs', {})
+                        profile = row['profile'] or {}
+
+                        def current_value(key):
+                            if key in {'S_allow_psi', 'SMYS_psi'}:
+                                resolved = _value(profile, key)
+                                if resolved in (None, '') and key == 'SMYS_psi':
+                                    return trace.get('design_inputs', {}).get('SMYS_MPa')
+                                return resolved
+                            if key in aliases:
+                                return inputs.get(aliases[key])
+                            return row.get(key, trace.get('overrides', {}).get(key, _value(profile, key)))
+
+                        missing = {key: value for key, value in values.items()
+                                   if current_value(key) in (None, '', 'unknown')}
+                        if manual_property:
+                            if {'S_allow_psi', 'SMYS_psi'} & missing.keys():
+                                missing['material_reference'] = values['material_reference']
+                            else:
+                                missing.pop('material_reference', None)
                         if dimension_key:
                             missing.update({key: values[key] for key in
                                             ('nps', 'schedule', 'D_outside_in', 'nominal_thickness_mm', 'dimension_reference')})
@@ -560,14 +689,13 @@ class Workspace:
 
     def prior_code_bases(self, cid):
         current = self.flow.comparison(cid)
-        if current.get('selected_ut_only'):
-            return []
         scope = tuple(current['current_selection'][:2])
         fields = ('code_asset_type', 'code_family', 'code_edition', 'code_evidence')
         suggestions = []
         seen = set()
         for other in self.flow.comparisons():
-            if other['id'] == cid or tuple(other['current_selection'][:2]) != scope:
+            if (other['id'] == cid or other.get('stale') or tuple(other['current_selection'][:2]) != scope
+                    or bool(other.get('selected_ut_only')) != bool(current.get('selected_ut_only'))):
                 continue
             preview = self.service.batch.preview(other['id'], options={'workspace_review': True})
             rows = [row for row in preview['rows'] if row.get('current_id')]
@@ -600,6 +728,11 @@ class Workspace:
         basis = {key: str(values.get(key) or '').strip() for key in (
             'code_asset_type', 'code_family', 'code_edition', 'code_evidence', 'code_owner_confirmed',
         )}
+        ut_class = str(values.get('api570_ut_class') or '').strip()
+        if ut_class and (ut_class not in {'1', '2', '3', '4', 'unassigned'}
+                         or basis['code_family'] != 'ASME B31.3'
+                         or basis['code_asset_type'] not in {'process_piping', 'production_flowline'}):
+            raise ValueError('Choose a documented API 570 service class for applicable B31.3 piping.')
         if basis['code_family'] not in CODES_BY_ASSET.get(basis['code_asset_type'], ()):
             raise ValueError('Choose a construction code that matches the asset and service boundary.')
         if basis['code_edition'] and not re.fullmatch(r'[0-9]{4}', basis['code_edition']):
@@ -610,10 +743,11 @@ class Workspace:
         if basis['code_owner_confirmed'] != 'yes':
             raise ValueError('Confirm the code basis for all locations in the selected scope.')
         if int(revision) != self.flow.revision():
-            raise ValueError('Project changed; refresh before applying changes')
-        rows = self.state(cid)['workspace']['rows']
+            raise ProjectRevisionConflict('Project changed. Review the latest sheet before applying this action.')
+        current = self.state(cid)['workspace']
+        rows = current['rows']
         if scope == 'sheet':
-            ids = [row['current_id'] for row in rows]
+            ids = [row['current_id'] for row in rows if row['current_id']]
         elif scope != 'selected':
             raise ValueError('Choose the current sheet or selected locations.')
         entries = {}
@@ -627,7 +761,10 @@ class Workspace:
             values = dict(basis, **{key: item['value'] for key, item in dimensions.items()})
             if row['geometry'] == 'straight_pipe':
                 values.update(shared)
-            if row.get('ut_material') and not existing.get(oid, {}).get('material'):
+            if ut_class and row['geometry'] in {'straight_pipe', 'elbow', 'tee', 'reducer', 'branch', 'fitting'}:
+                values['api570_ut_class'] = ut_class
+            if (not current['comparison'].get('selected_ut_only') and row.get('ut_material')
+                    and not existing.get(oid, {}).get('material')):
                 values['material'] = row['ut_material']['value']
                 values['source_config_reference'] = json.dumps({'material': row['ut_material']['cell']})
             if dimensions and 'dimension_reference' not in existing.get(oid, {}):
@@ -803,6 +940,43 @@ class Workspace:
         self.service.batch.apply_overrides(cid, revision, [], [], {}, per_row_values=changes)
         return dict(message=f'Documented fitting inputs saved for {len(changes)} locations.')
 
+    def confirm_history(self, cid, revision, ids, reason):
+        from evaluator.history_coverage import confirmed
+        from evaluator.inspection_time import elapsed_days
+        ids = set(ids)
+        reason = str(reason or '').strip()
+        if not ids or not reason:
+            raise ValueError('Select locations and document how you confirmed physical continuity.')
+        with self.flow.change('Confirm physical UT history', inputs=False, expected=revision,
+                              actor=local_actor(), reason=reason) as db:
+            comp = self.flow.comparison(cid)
+            if comp['stale']:
+                raise ValueError('Inspection evidence changed. Rebuild the comparison before confirming.')
+            eligible = []
+            for pair in comp['rows']:
+                if pair.get('current_id') not in ids:
+                    continue
+                old, new = pair.get('previous'), pair.get('current')
+                if not old or not new or pair.get('kind') not in {'matched', 'lifecycle_mismatch'}:
+                    raise ValueError('Only unique previous/current candidates can be confirmed together.')
+                if (any(r.get('raw_unit') != 'mm' or r.get('review_status') == 'excluded' for r in (old, new))
+                        or self.flow._key(old) is None or self.flow._key(old) != self.flow._key(new)):
+                    raise ValueError('Check the selected pair’s location, units and inclusion before confirming.')
+                try:
+                    if elapsed_days(old.get('inspection_date'), new.get('inspection_date'), '365') <= 0:
+                        raise ValueError()
+                except (ValueError, TypeError) as exc:
+                    raise ValueError('Confirm chronological inspection dates before accepting the pair.') from exc
+                eligible.append(pair)
+            if {pair['current_id'] for pair in eligible} != ids:
+                raise ValueError('Some selected readings have no unique previous candidate.')
+            for pair in eligible:
+                if not confirmed(pair, comp):
+                    pair.update(kind='matched', accepted=True, basis='Reviewer confirmed physical continuity: '+reason)
+            db.execute('UPDATE wf_comparisons SET payload=? WHERE id=?', (json.dumps(comp), cid))
+            self.service.batch._stale(db, cid)
+        return dict(comparison_id=cid, message=f'Confirmed {len(eligible)} physical UT pairs.')
+
     def evaluate(self,cid,revision,sheet=None,basis=None):
         # Saved review flags apply per row, keeping unconfirmed rows withheld.
         basis = basis or self.service.batch.settings(cid).get('basis', 'assigned')
@@ -876,33 +1050,61 @@ class Workspace:
 
     def campaign_dates(self,cid,revision,dates):
         comp=self.flow.comparison(cid)
-        selections=[comp['baseline'],comp['current_selection']]
-        readings=[r for selection in selections for r in self.flow._selection(*selection)]
-        allowed={r['campaign'] for r in readings}
-        if not dates or not set(dates)<=allowed:raise ValueError('Choose dates for inspection campaigns in this comparison')
-        with self.flow.change('Confirm individual campaign dates',expected=revision,actor=local_actor(),reason='Exact inspection dates entered per reading campaign') as db:
-            for campaign,chosen in dates.items():
-                self.service.resolve_campaign_date.__wrapped__(self.service,*comp['current_selection'][:2],campaign,chosen,local_actor(),'Exact campaign date confirmed in workspace')
-            self._refresh(db,comp,{r['observation_id'] for r in readings if r['campaign'] in dates})
+        selections = (comp['baseline'], comp['current_selection'])
+        readings = [r for selection in selections for r in self.flow._selection(*selection)]
+        keys = {}
+        for r in readings:
+            keys.setdefault(r['campaign'], set()).add((r['source_id'], r['sheet_name']))
+        if not dates or not set(dates) <= keys.keys():
+            raise ValueError('Choose dates for inspection campaigns in this comparison.')
+        if comp.get('cross_sheet') and any(len(keys[campaign]) != 1 for campaign in dates):
+            raise ValueError('This campaign label exists in both sources. Resolve each source separately.')
+        with self.flow.change('Confirm individual campaign dates', expected=revision, actor=local_actor(),
+                              reason='Exact inspection dates entered per reading campaign') as db:
+            for campaign, chosen in dates.items():
+                if len(keys[campaign]) > 1:
+                    # Legacy dates control targeted the current sheet. Explicit
+                    # two-source comparisons cannot use that ambiguity.
+                    source, sheet = comp['current_selection'][:2]
+                else:
+                    source, sheet = next(iter(keys[campaign]))
+                self.service.resolve_campaign_date.__wrapped__(self.service, source, sheet, campaign,
+                    chosen, local_actor(), 'Exact campaign date confirmed in workspace')
+            self._refresh(db, comp, {r['observation_id'] for r in readings
+                if r['campaign'] in dates and (len(keys[r['campaign']]) == 1 or
+                    [r['source_id'],r['sheet_name']] == comp['current_selection'][:2])})
         return cid
 
-    def pair_source_row(self,cid,revision,oid):
+    def pair_source_row(self,cid,revision,oid,reason=None):
         comp=self.flow.comparison(cid)
         current=next((r for r in self.flow._selection(*comp['current_selection']) if r['observation_id']==oid),None)
         if not current:raise ValueError('Choose a current reading')
         matches=[r for r in self.flow._selection(*comp['baseline']) if (r['source_id'],r['sheet_name'],re.search(r'\d+',r['cell'])[0])==(current['source_id'],current['sheet_name'],re.search(r'\d+',current['cell'])[0])]
         if len(matches)!=1:raise ValueError('No unique previous measurement exists on this source row')
-        self.flow.pair(cid,matches[0]['observation_id'],oid,True,local_actor(),'Confirmed same physical UT source row: '+matches[0]['cell']+' to '+current['cell'],revision)
-        return cid
+        return self.rematch(cid, revision, oid, previous_id=matches[0]['observation_id'], reason=reason)
 
-    def rematch(self,cid,revision,oid=None,values=None,previous_id=None):
+    def rematch(self,cid,revision,oid=None,values=None,previous_id=None,reason=None):
         from evaluator.importing.reading_identity import normalize
         comp=self.flow.comparison(cid)
         current={r['observation_id']:r for r in self.flow._selection(*comp['current_selection'])}
         if oid and oid not in current:raise ValueError('Choose a current reading in this comparison')
         if previous_id:
-            available={r['observation_id'] for r in self.flow._selection(*comp['baseline'])}
-            if previous_id not in available:raise ValueError('Previous reading is outside this comparison')
+            from evaluator.inspection_time import elapsed_days
+
+            reason = str(reason or '').strip()
+            if not oid or not reason:
+                raise ValueError('Choose the readings and document how you confirmed physical continuity.')
+            old = next((r for r in self.flow._selection(*comp['baseline']) if r['observation_id'] == previous_id), None)
+            if old is None:
+                raise ValueError('Previous reading is outside this comparison')
+            new = current[oid]
+            if any(r['raw_unit'] != 'mm' for r in (old, new)):
+                raise ValueError('Manual pair requires millimetre readings.')
+            try:
+                if elapsed_days(old['inspection_date'], new['inspection_date'], '365') <= 0:
+                    raise ValueError()
+            except (ValueError, TypeError) as exc:
+                raise ValueError('Confirm chronological inspection dates before accepting the pair.') from exc
             if any(r.get('accepted') and r.get('previous_id')==previous_id and r.get('current_id')!=oid for r in comp['rows']):raise ValueError('That previous reading is already assigned to another location')
             with _LOCK,connection(self.service.repository.path) as db:
                 if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
@@ -910,7 +1112,7 @@ class Workspace:
                     for pair in comp['rows']:
                         if pair.get('current_id')==oid:pair['accepted']=False
                     db.execute('UPDATE wf_comparisons SET payload=? WHERE id=?',(json.dumps(comp),cid))
-                self.flow.pair(cid,previous_id,oid,True,local_actor(),'Previous UT selected inline after review of section, joint, band and size',self.flow.revision())
+                self.flow.pair(cid,previous_id,oid,True,local_actor(),reason,self.flow.revision())
             return cid
         allowed={'section','joint','band','size','component'}
         if values and (not set(values)<=allowed or any(not str(v).strip() for v in values.values())):raise ValueError('Enter nonempty identity fields')
@@ -925,7 +1127,6 @@ class Workspace:
                     config=self.service.batch.settings(cid)
                     entry=config.setdefault('row_overrides',{}).setdefault(oid,{})
                     entry['geometry']=values['component']
-                    if values['component']!='unknown':entry['material']='A106 B' if values['component']=='straight_pipe' else 'A234 WPB'
                     entry['reviewed']='no'
                     for key in ('S_allow_psi','SMYS_psi','material_reference'):
                         entry.pop(key,None)

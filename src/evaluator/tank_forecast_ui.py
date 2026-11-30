@@ -27,8 +27,10 @@ def page(service, form=None, error=''):
     records = ''.join(_trace(row) for row in history(service.workflow) if row['method'] == 'api653_forecast')
     return shell('Next-inspection tank assessment',
                  '<section><h1>Next-inspection tank assessment</h1>'
+                 '<p><a href="/tanks">Back to tank checks</a></p>'
                  '<p>Enter the reviewed controlling wall for each whole shell course. '
-                 'Use the original design fill height and a common tank-bottom datum.</p>'
+                 'Use the original design fill height and a common tank-bottom datum. '
+                 'Use an adopted rate supported by the inspection history for each course.</p>'
                  f'<form method="post" action="/tanks/forecast"><input type="hidden" name="revision" value="{service.workflow.revision()}">'
                  '<input type="hidden" name="method" value="api653_forecast"><input type="hidden" name="component" value="Shell courses">'
                  f'{controls}<label>Shell courses (CSV)<textarea name="courses" rows="8" required>'
@@ -36,10 +38,12 @@ def page(service, form=None, error=''):
                  '<p>Paste one row per course below the headers, starting at the bottom course.</p>'
                  f'{conditions}'
                  '<p>Mapped pit lines must cover the assessed areas. The forecast projects depth using each entered rate and uses the reviewed vertical extents as entered.</p>'
-                 '<label><input type="checkbox" name="applicability" value="yes" required> '
+                 '<label><input type="checkbox" name="applicability" value="yes" required'
+                 f'{" checked" if form.get("applicability") == "yes" else ""}> '
                  'I reviewed whole-course applicability, controlling readings, rates and shell coverage.</label>'
                  '<button>Save tank forecast</button></form></section>'
-                 f'<section id="saved-tank-forecasts"><h2>Saved tank forecasts</h2>{records}</section>',
+                 f'<section id="saved-tank-forecasts"><h2>Saved tank forecasts</h2>'
+                 f'{records or "<p>Saved forecasts will appear here.</p>"}</section>',
                  error, active='/tanks')
 
 

@@ -97,21 +97,61 @@ function bindReferences(referenceData) {
         groups.push(lookup);
     }
 
-    if (referenceData.stresses) {
-        const rows = referenceData.stresses;
-        const materialRows = () => rows.filter(row => row.material === control('material').value);
-        const setTemperatures = selected => setOptions('temperature',
-            materialRows().map(row => [row.temperature, row.label]), selected);
-        const lookup = () => {
-            const row = materialRows().find(item => item.temperature === control('temperature').value);
-            return row && {fields: {[referenceData.stressTarget]: row.stress}, reference: row.reference};
-        };
-        const apply = () => populateGroup(lookup(), [referenceData.stressTarget]);
-        setOptions('material', choices(rows.map(row => row.material)), referenceData.selection.material);
-        setTemperatures(referenceData.selection.temperature);
-        control('material').addEventListener('change', () => { setTemperatures(); apply(); });
-        control('temperature').addEventListener('change', apply);
-        groups.push(lookup);
+    if (referenceData.stressLookup) {
+        const {basis, target, ambient, materials} = referenceData.stressLookup;
+        const stress = control(target);
+        const temperature = control('design_temperature_F');
+        const thickness = control('material_thickness_mm');
+        let generation = 0;
+        let manual = stress.value !== '';
+        let citation = '';
+        groups.push(() => citation ? {fields: {}, reference: citation} : null);
+        setOptions('material', choices(materials), referenceData.selection.material);
+
+        async function updateStress() {
+            const request = ++generation;
+            const material = control('material').value;
+            const design = temperature.value || ambient;
+            citation = '';
+            if (!manual) stress.value = '';
+            if (!material) {
+                showSources();
+                return;
+            }
+            try {
+                const response = await fetch('/api/workspace/reference_preview', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({values: {...basis, material, temperature_F: design,
+                        material_thickness_mm: thickness?.value}}),
+                });
+                if (!response.ok) throw new Error('Reference lookup failed');
+                const result = await response.json();
+                if (request !== generation) return;
+                const entry = result.entries.find(item => item.key === 'S_allow_psi');
+                if (entry && !manual) stress.value = entry.amount;
+                if (entry) {
+                    const designLabel = temperature.value ? `Design temperature ${design} °F` : 'Ambient design temperature 25 °C / 77 °F';
+                    const provenance = manual && Number(stress.value) !== Number(entry.amount)
+                        ? 'Manual S retained. Library basis: ' : '';
+                    citation = [designLabel, provenance + entry.reference, ...(entry.notes || [])].join(' · ');
+                    manual = manual && Number(stress.value) !== Number(entry.amount);
+                } else {
+                    citation = result.missing.join(' ');
+                }
+            } catch {
+                if (request !== generation) return;
+                citation = 'Reference lookup unavailable. Enter a reviewed allowable stress.';
+            }
+            showSources();
+        }
+
+        for (const input of [control('material'), temperature, thickness]) {
+            input?.addEventListener('change', updateStress);
+        }
+        stress.addEventListener('input', () => { manual = stress.value !== ''; });
+        stress.addEventListener('change', updateStress);
+        if (control('material').value) updateStress();
     }
 
     if (referenceData.liquidStrength) {
@@ -151,7 +191,7 @@ function bindReferences(referenceData) {
             match('SMYS_psi', gas.gradeForms[control('material').value]?.includes(control('product_form').value) && gas.grades[control('material').value],
                   gas.smys_reference), 'SMYS_psi');
         control('product_form').addEventListener('change', updateGrade);
-        bind('temperature', Object.keys(gas.temperatures).map(value => [value, value + ' °F']), () =>
+        bind('temperature', Object.keys(gas.temperatures).map(value => [value, value === gas.ambient ? 'Ambient 25 °C / 77 °F' : value + ' °F']), () =>
             match('T_temp', gas.temperatures[control('temperature').value], gas.temperature_reference), 'T_temp');
         bind('basic_class', Object.keys(gas.classes).map(value => [value, 'Class ' + value]), () =>
             match('F_class', gas.classes[control('basic_class').value], gas.class_reference), 'F_class');
@@ -250,4 +290,57 @@ if (libraryFilters) {
     libraryFilters.addEventListener('change', filterLibrary);
     libraryFilters.hidden = false;
     filterLibrary();
+}
+
+
+for (const filters of document.querySelectorAll('.reference-filters[data-table]')) {
+    const table = document.getElementById(filters.dataset.table);
+    const rows = [...table.tBodies[0].rows];
+    const selects = [...filters.querySelectorAll('select')];
+    const query = filters.querySelector('input');
+    const count = filters.querySelector('[role="status"]');
+
+    function narrowOptions(candidates, select) {
+        const selected = select.value;
+        const entries = [...new Set(candidates.map(row => row.dataset[select.name]))]
+            .filter(Boolean).sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+        select.replaceChildren(new Option('All', ''),
+            ...entries.map(entry => new Option(entry, entry)));
+        select.value = entries.includes(selected) ? selected : '';
+        select.disabled = entries.length === 0;
+        return select.value ? candidates.filter(row => row.dataset[select.name] === select.value) : candidates;
+    }
+
+    const filter = () => {
+        const candidates = selects.reduce(narrowOptions, rows);
+        const terms = query.value.trim().toLowerCase().split(/\s+/);
+        const visible = new Set(candidates.filter(row => {
+            const text = row.textContent.toLowerCase();
+            return terms.every(term => text.includes(term));
+        }));
+        for (const row of rows) row.hidden = !visible.has(row);
+        count.textContent = visible.size + ' of ' + rows.length + ' entries';
+    };
+    filters.addEventListener('input', filter);
+    filters.addEventListener('change', filter);
+    filters.hidden = false;
+    filter();
+}
+
+const sourceFilters = document.getElementById('asme-source-filters');
+if (sourceFilters) {
+    const edition = sourceFilters.elements.code;
+    const table = sourceFilters.elements.table;
+    const available = [...document.querySelector('#asme-table-options').content.querySelectorAll('option')];
+
+    function updateTables() {
+        const previous = table.value;
+        const choices = available.filter(option => option.dataset.edition === edition.value);
+        table.replaceChildren(new Option('All tables', ''), ...choices.map(option => option.cloneNode(true)));
+        table.value = choices.some(option => option.value === previous) ? previous : '';
+        table.disabled = choices.length === 0;
+    }
+
+    edition.addEventListener('change', updateTables);
+    updateTables();
 }

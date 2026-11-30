@@ -24,4 +24,4 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
-evaluator = ["data/*.json", "data/templates/*.json", "static/*.html", "static/*.css", "static/*.js"]
+evaluator = ["data/*.json", "data/*.json.gz", "data/templates/*.json", "static/*.html", "static/*.css", "static/*.js"]

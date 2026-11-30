@@ -5,6 +5,7 @@ from openpyxl.reader.excel import ExcelReader
 from .separator import extract as separator
 from .tlb import extract as pipeline
 from .regions import ExtractionResult
+from .generic_ut import extract as generic
 
 
 def extract(path, sheet, *, workbook=None, source_hash=None):
@@ -15,7 +16,9 @@ def extract(path, sheet, *, workbook=None, source_hash=None):
         results=[adapter(path,sheet,workbook=book,source_hash=digest) for adapter in (separator,pipeline)]
         supported=[r for r in results if r.observations]
         if len(supported)==1:return supported[0]
-        return ExtractionResult(digest,sheet,(),('Both supported layouts matched; manual layout review is required.' if supported else 'Whole sheet preserved; no supported measurement layout recognized.',))
+        if supported:
+            return ExtractionResult(digest,sheet,(),('Both supported layouts matched; manual layout review is required.',))
+        return generic(book[sheet], digest)
     finally:
         if workbook is None:book.close()
 

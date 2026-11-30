@@ -2,10 +2,10 @@
 from evaluator.tanks import METHODS, STATUS, history
 from evaluator.tank_ut import MAPPINGS
 from evaluator.desk_ui import shell
-from evaluator.workflow_ui import E, field, hidden, person
+from evaluator.workflow_ui import E, field, hidden
 
 
-def page(service, notice='', *, active_method=None):
+def page(service, notice='', *, active_method=None, submitted=None):
     revision = service.workflow.revision()
     records = [record for record in history(service.workflow) if record['method'] != 'api653_forecast']
     body = ('<div class="document-heading"><div><h1>Tank assessments</h1>'
@@ -14,68 +14,83 @@ def page(service, notice='', *, active_method=None):
             '<p><a href="/tanks/forecast">Next-inspection shell and fill height</a></p>'
             '<div class="tank-methods">')
     for method, (label, fields) in METHODS.items():
+        values = (submitted or {}) if method == active_method else {}
+
+        def input_field(key, label, **kwargs):
+            return field(key, label, values.get(key, ''), **kwargs)
+
+        def option(key, value, label):
+            selected = ' selected' if values.get(key) == value else ''
+            return f'<option value="{E(value)}"{selected}>{E(label)}</option>'
+
+        def checked(key):
+            return ' checked' if values.get(key) == 'yes' else ''
+
         opened = ' open' if method == active_method else ''
         body += (f'<details class="card tank-method"{opened}><summary>{E(label)}</summary>'
                  '<form class="tank-form" method="post" action="/tanks">')
         body += hidden('revision', revision) + hidden('method', method)
-        body += field('tank', 'Tank ID') + field('component', 'Course / area / bottom zone')
+        body += input_field('tank', 'Tank ID') + input_field('component', 'Course / area / bottom zone')
         if method == 'api650':
             body += ('<label>Course position<select name="course_position"><option value="">Choose if applicable</option>'
-                     '<option value="lowest">Lowest course</option><option value="upper">Upper course</option></select></label>'
+                     + option('course_position', 'lowest', 'Lowest course')
+                     + option('course_position', 'upper', 'Upper course') + '</select></label>'
                      '<p>The app looks up the nominal plate minimum from diameter. Course position matters between 3.2 and 15 m.</p>')
         if method == 'api653_shell':
             body += ('<label>Evaluation scope<select name="scope" required>'
-                     '<option value="">Choose…</option><option value="whole">Entire course</option>'
-                     '<option value="local">Local area</option></select></label>'
+                     '<option value="">Choose…</option>' + option('scope', 'whole', 'Entire course')
+                     + option('scope', 'local', 'Local area') + '</select></label>'
                      '<p>Use the same datum for both heights. For local assessment, enter t1 from the inspector-reviewed profile (at least five equally spaced readings over L) and the least thickness t2 excluding pits. This method excludes reconstructed tanks.</p>')
         mapped = set(MAPPINGS.get(method, ()))
-        body += ''.join(field(key, name, kind='number', required=key not in mapped and key not in {'nominal_min_mm', 'governing_min_mm', 'table_min_mm', 't2_mm', 'other_load_H_m'}) for key, name in fields.items())
+        body += ''.join(input_field(key, name, kind='number', required=key not in mapped and key not in {'nominal_min_mm', 'governing_min_mm', 'table_min_mm', 't2_mm', 'other_load_H_m'}) for key, name in fields.items())
         if mapped:
-            choices = ''.join(f'<option value="{E(source["source_id"])}">{E(source["file_name"])} · {E(source["source_id"][:10])}</option>'
+            choices = ''.join(option('ut_source', source['source_id'], f'{source["file_name"]} · {source["source_id"][:10]}')
                               for source in service.sources())
-            body += ('<details><summary>Use cells from an imported UT workbook</summary>'
+            body += (f'<details{" open" if values.get("ut_source") else ""}><summary>Use cells from an imported UT workbook</summary>'
                      '<p>Choose a workbook already imported through the workbook library. Map cells by address, separated by commas. '
                      'Selected cells supply the thickness inputs in place of manually entered values.</p>'
                      f'<label>Workbook<select name="ut_source"><option value="">Manual thickness inputs</option>{choices}</select></label>')
-            body += field('ut_sheet', 'Exact worksheet name', required=False)
-            body += field('ut_date', 'Inspection date', kind='date', required=False)
+            body += input_field('ut_sheet', 'Exact worksheet name', required=False)
+            body += input_field('ut_date', 'Inspection date', kind='date', required=False)
             if method == 'api653_shell':
                 labels = ('Course minimum readings or local t1 profile readings', 'Local t2 area readings excluding pits')
-                body += ('<label class="check"><input type="checkbox" name="ut_profile_reviewed" value="yes">'
+                body += (f'<label class="check"><input type="checkbox" name="ut_profile_reviewed" value="yes"{checked("ut_profile_reviewed")}>'
                          'For local assessment, I verified the selected t1 cells cover the controlling equally spaced profile over L and t2 covers the surveyed area.</label>')
             else:
                 labels = ('Bottom-side minimum reading cells', 'Product-side minimum reading cells')
-            body += field('ut_primary', labels[0], required=False) + field('ut_secondary', labels[1], required=False)
-            body += '<label class="check"><input name="ut_mm" type="checkbox" value="yes">Mapped readings are in millimetres.</label></details>'
+            body += input_field('ut_primary', labels[0], required=False) + input_field('ut_secondary', labels[1], required=False)
+            body += f'<label class="check"><input name="ut_mm" type="checkbox" value="yes"{checked("ut_mm")}>Mapped readings are in millimetres.</label></details>'
         if method == 'api653_bottom':
             body += ('<label>API 653 Table 4.4a bottom design<select name="bottom_design">'
                      '<option value="">Enter reviewed minimum manually</option>'
-                     '<option value="no_leak_containment">No leak detection and containment · 2.54 mm</option>'
-                     '<option value="leak_detection_containment">Leak detection and containment · 1.27 mm</option>'
-                     '<option value="qualified_reinforced_lining">API 652 reinforced lining over 1.27 mm · 1.27 mm</option></select></label>')
+                     + option('bottom_design', 'no_leak_containment', 'No leak detection and containment · 2.54 mm')
+                     + option('bottom_design', 'leak_detection_containment', 'Leak detection and containment · 1.27 mm')
+                     + option('bottom_design', 'qualified_reinforced_lining', 'API 652 reinforced lining over 1.27 mm · 1.27 mm')
+                     + '</select></label>')
         if method == 'api653_pits':
             body += ('<label>Pit observations (one per line: vertical line ID, start mm, end mm, remaining thickness mm)'
-                     '<textarea name="pit_rows" rows="5" required></textarea></label>'
-                     '<label class="check"><input name="scattered" type="checkbox" value="yes" required>'
+                     f'<textarea name="pit_rows" rows="5" required>{E(values.get("pit_rows"))}</textarea></label>'
+                     f'<label class="check"><input name="scattered" type="checkbox" value="yes" required{checked("scattered")}>'
                      'These are widely scattered shell pits and all relevant vertical lines were surveyed.</label>')
         if method == 'api653_critical':
             body += '<p>Use unaveraged minima in the zone extending 75 mm radially inward from the shell inside edge.</p>'
         if method == 'api653_annular':
             body += ('<label>Annular lookup method<select name="annular_mode">'
-                     '<option value="local_pdf">Generate from verified local PDF</option>'
-                     '<option value="manual">Enter reviewed table value</option></select></label>'
+                     + option('annular_mode', 'local_pdf', 'Look up the packaged SI table')
+                     + option('annular_mode', 'manual', 'Enter reviewed table value') + '</select></label>'
                      '<p>For automatic lookup, enter the reviewed first-course thickness and stress. Gravity selects the SI table. The lookup uses the applicable table band without interpolation. '
                      'Use the as-constructed thickness for Table 4.5a or confirm the applicable product or hydrotest basis for Table 5.1a.</p>')
-            body += field('shell_course_mm', 'Reviewed first-course thickness (mm)', kind='number', required=False)
-            body += field('shell_stress_MPa', 'Reviewed first-course stress (MPa)', kind='number', required=False)
+            body += input_field('shell_course_mm', 'Reviewed first-course thickness (mm)', kind='number', required=False)
+            body += input_field('shell_stress_MPa', 'Reviewed first-course stress (MPa)', kind='number', required=False)
             body += ('<label>Manual lookup table<select name="annular_table">'
-                     '<option value="">Choose…</option><option>API 653 Table 4.5a</option>'
-                     '<option>API 650 Table 5.1a</option></select></label>'
-                     '<label class="check"><input name="nonseismic" type="checkbox" value="yes" required>'
+                     '<option value="">Choose…</option>'
+                     + option('annular_table', 'API 653 Table 4.5a', 'API 653 Table 4.5a')
+                     + option('annular_table', 'API 650 Table 5.1a', 'API 650 Table 5.1a') + '</select></label>'
+                     f'<label class="check"><input name="nonseismic" type="checkbox" value="yes" required{checked("nonseismic")}>'
                      'This ring is not thickened for seismic loading. I checked foundation support and the shell stress used in the lookup.</label>')
-            body += field('table_evidence', 'Lookup evidence, including edition, row and shell stress basis')
-        body += person()
-        body += ('<label class="check"><input name="applicability" type="checkbox" value="yes" required>'
+            body += input_field('table_evidence', 'Lookup evidence, including edition, row and shell stress basis')
+        body += input_field('reviewer', 'Reviewer') + input_field('reason', 'Evidence / reason')
+        body += (f'<label class="check"><input name="applicability" type="checkbox" value="yes" required{checked("applicability")}>'
                  'I checked the method, scope, edition and input sources for this component.</label>'
                  '<button class="primary">Calculate and save draft</button></form></details>')
     body += '</div><section id="saved-tank-calculations"><h2>Saved tank calculations</h2>'

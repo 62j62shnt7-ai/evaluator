@@ -14,6 +14,8 @@ import threading
 import webbrowser
 
 from evaluator.app_services import ProjectService
+from evaluator.workspace import WorksheetRevisionConflict
+from evaluator.workflow import ProjectRevisionConflict
 
 
 def page(service, notice=''):
@@ -27,6 +29,8 @@ def make_handler(service):
         def _reply(self,body,status=200,content_type='text/html; charset=utf-8',headers=()):
             raw=body.encode('utf-8') if isinstance(body,str) else body
             self.send_response(status); self.send_header('Content-Type',content_type); self.send_header('Content-Length',str(len(raw))); self.send_header('X-Content-Type-Options','nosniff')
+            if urlsplit(self.path).path in {'/', '/workspace', '/assets/workspace.js'} or content_type == 'application/json':
+                self.send_header('Cache-Control', 'no-store')
             for k,v in headers:self.send_header(k,v)
             self.end_headers(); self.wfile.write(raw)
         def _redirect(self,message):
@@ -45,6 +49,11 @@ def make_handler(service):
                     self._reply('Saved calculation not found', 404, 'text/plain')
                 else:
                     self._reply(calculation_page(batch, row))
+                return
+            if path == '/codes/source-tables':
+                from evaluator.asme_catalog_ui import page as asme_catalog
+
+                self._reply(asme_catalog(parse_qs(urlsplit(self.path).query)))
                 return
             if path == '/codes':
                 from evaluator.code_guide import page as code_guide
@@ -277,14 +286,14 @@ def make_handler(service):
                     try:
                         save(service.workflow, form)
                     except ValueError as exc:
-                        self._reply(tank_page(service, str(exc), active_method=form.get('method')), 400)
+                        self._reply(tank_page(service, str(exc), active_method=form.get('method'), submitted=form), 400)
                         return
                     self._reply('', 303, 'text/plain', (('Location', '/tanks#saved-tank-calculations'),))
                     return
                 if path!='/workspace/upload' and not path.startswith('/api/workspace/'):
                     self._reply('Not found',404,'text/plain');return
                 if path.startswith('/api/workspace/'):
-                    if path.rsplit('/',1)[-1] not in {'prior_code_bases','location_preview','reference_preview','import','apply','apply_code_basis','prefill_sheet_materials','review_workbook_pipes','review_fittings','record_sleeve_assessment','evaluate','correct','dates','pair','identity','undo','delete_source','reset_project','restore_cleanup'}:
+                    if path.rsplit('/',1)[-1] not in {'map_sheet','scan_workbook','compare_sheets','prior_code_bases','location_preview','reference_preview','import','apply','apply_code_basis','prefill_sheet_materials','review_workbook_pipes','review_fittings','record_sleeve_assessment','confirm_history','evaluate','correct','dates','pair','identity','undo','delete_source','reset_project','restore_cleanup'}:
                         self._reply(json.dumps({'error':'Workspace action not found.'}),404,'application/json');return
                     from evaluator.workspace_api import action
                     length=int(self.headers.get('Content-Length','0'))
@@ -315,6 +324,11 @@ def make_handler(service):
                     result = {'source_id': record.sha256,
                               'message': 'Workbook imported. Choose the UT sheet with your readings.'}
                     self._reply(json.dumps(result),200,'application/json');return
+            except WorksheetRevisionConflict as exc:
+                self._reply(json.dumps({'error': str(exc), 'code': 'worksheet_revision_conflict',
+                                        'revision': exc.revision}), 409, 'application/json')
+            except ProjectRevisionConflict as exc:
+                self._reply(json.dumps({'error': str(exc), 'code': 'project_revision_conflict'}), 409, 'application/json')
             except (ValueError,KeyError,TypeError,json.JSONDecodeError) as exc:
                 self._reply(json.dumps({'error':str(exc)}),400,'application/json')
         def log_message(self,format,*args): pass

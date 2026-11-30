@@ -13,8 +13,9 @@ ROOT = Path(__file__).resolve().parents[2] / 'src/evaluator/static'
 def test_active_workspace_only_exposes_current_workflow():
     html = (ROOT / 'workspace.html').read_text()
     for old in ['/legacy', '/readings-only', 'id="basis"', 'name="code_family"',
-                'name="temperature_F"', 'id="catalog"', 'id="confirmSelected"', 'Separator 204']:
+                'id="catalog"', 'id="confirmSelected"', 'Separator 204']:
         assert old not in html
+    assert 'name="temperature_F" type="number" step="any" placeholder="25 °C (77 °F) default"' in html
     for field in ['material', 'P_psi', 'D_outside_in', 'nominal_thickness_mm',
                   'structural_minimum_mm', 'adopted_rate_mm_year']:
         assert f'name="{field}"' in html
@@ -68,7 +69,9 @@ def test_retired_routes_and_saved_calculation_exports():
         response = client.getresponse()
         assert response.status == 200
         assert response.getheader('Content-Type') == 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        sheet = load_workbook(io.BytesIO(response.read()), data_only=True)['Calculations']
+        workbook = load_workbook(io.BytesIO(response.read()), data_only=True)
+        sheet = workbook['Calculations']
+        assert any(row[2] == 'P × OD × 25.4 / (2 × S + 0.8 × P)' for row in workbook['Calculation trace'].values)
         assert sheet.freeze_panes == 'B3'
         assert list(sheet.values)[1:] == [
             tuple(column['label'] for column in snapshot['columns']),

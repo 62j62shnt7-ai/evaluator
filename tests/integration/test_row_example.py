@@ -52,8 +52,18 @@ def test_batch_row_uses_shared_logic():
     service = object.__new__(BatchService)
     row = service._calculate_row(item, config)
     assert float(row['remaining_life_years']) == pytest.approx(74.5971461187)
-    assert row['row7']['result'] == 'Safe'
+    assert row['row7']['result'] == 'Above workbook screening threshold'
     assert row['due_date'] == '2036-11-03'
+    config['row_overrides']['current']['E_quality'] = '.85'
+    wrong = service._calculate_row(item, config)
+    assert wrong['row7'] is None and 'ROW7_FACTOR_NOT_APPLICABLE' in ' '.join(wrong['issues'])
+    config['row_overrides']['current'].pop('E_quality')
+    item['pair'].update(kind='lifecycle_mismatch', accepted=False)
+    config['workspace_review'] = True
+    blocked = service._calculate_row(item, config)
+    assert blocked['row7'] is None and blocked['forecast_mawp_MPa'] is None
+    assert any('Confirm the physical' in issue for issue in blocked['issues'])
+
 
 
 def test_row7_withholds_without_explicit_code_basis():

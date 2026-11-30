@@ -80,8 +80,8 @@ class ProjectService:
         if not row or not row[0]: return None
         return json.loads(row[0])
 
-    @tracked('Extract report sheet')
-    def extract(self, source_id: str, sheet_name: str):
+    @tracked('Extract report sheet', sheet_scoped=True)
+    def extract(self, source_id: str, sheet_name: str, *, mapping: dict | None = None):
         record=next((r for r in self.repository.sources() if r.sha256==source_id),None)
         if record is None: raise KeyError('unknown source')
         with connection(self.repository.path) as db:
@@ -89,7 +89,20 @@ class ProjectService:
         if not row: raise KeyError('unknown source')
         whole_sheet=snapshot_sheet(record.stored_path,sheet_name)
         from evaluator.importing.detect import extract as detect_layout
-        result=detect_layout(record.stored_path,sheet_name,source_hash=source_id)
+        if mapping is None:
+            result=detect_layout(record.stored_path,sheet_name,source_hash=source_id)
+        else:
+            with connection(self.repository.path) as db:
+                if db.execute('SELECT 1 FROM readings WHERE source_id=? AND sheet_name=? LIMIT 1',
+                              (source_id, sheet_name)).fetchone():
+                    raise ValueError('This sheet already has measurement records. Use a separate pilot project to test a new mapping without replacing them.')
+            from openpyxl import load_workbook
+            from evaluator.importing.generic_ut import mapped
+            book=load_workbook(record.stored_path,data_only=False,keep_links=False)
+            try:result=mapped(book[sheet_name],source_id,mapping)
+            finally:book.close()
+            whole_sheet['manual_mapping'] = mapping
+
         items=[]
         for draft in result.observations:
             oid=observation_id(result.source_hash,draft.source.sheet,draft.source.cell,draft.campaign_label)

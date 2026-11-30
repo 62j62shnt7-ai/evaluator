@@ -7,8 +7,8 @@ def result_rows(result):
     rows = []
     rows.append(['Location','Previous date','Current date','Previous UT mm','Current UT mm','Material','Pd psi','OD in','Nominal mm','Structural mm','S psi','Pressure thickness mm','Required thickness mm','Calculated CR mm/year','CR used mm/year','CR basis','Remaining life years','Interval years','t in MAWP mm','Next-inspection component pressure psi','Result','Next inspection','Missing inputs','Fitting pressure checked psi','Fitting minimum wall mm','Fitting projected credited wall mm','Fitting projection interval years','Fitting current exceeds minimum','Fitting projected exceeds minimum','Fitting assessment reference','Bend measured position','Bend location pressure candidate psi','Bend calculation rule','Bend design basis record','Other pressure candidate psi','Other pressure assessment basis','Bend tag','Governing bend pressure psi','Governing bend positions','Bend coverage issues','Qualified next-interval fitting pressure psi','Qualification minimum wall mm','Qualification temperature F','Qualification reference','Qualification pressure-wall schedule','Qualified fitting tag','Qualification UT location','Component geometry','Reviewed workbook input references','Review note','Documented Sleeve-T assembly assessment',
                      'Fitting screening basis', 'Screening pressure wall mm', 'Screening required wall mm',
-                     'Screening CR mm/year', 'Screening remaining life years', 'Screening interval years',
-                     'Screening next inspection', 'Screening draft current pressure psi',
+                     'Screening CR mm/year', 'Screening remaining life years', 'Screening draft interval years',
+                     'Screening draft planning date', 'Screening draft current pressure psi',
                      'Screening draft forecast pressure psi'])
     screening_fields = (
         'pressure_wall_mm', 'required_wall_mm', 'rate_mm_year', 'remaining_life_years',
@@ -86,14 +86,13 @@ def review_rows(result):
             profile.get('code_family'), str(profile.get('code_edition') or ''),
         )))
         record['Forecast MAWP (psi)'] = next((value for value in (
-            record['Screening draft forecast pressure psi'],
             progress.get('bend_forecast_pressure_psi'),
             progress.get('qualified_forecast_pressure_psi'),
             record.pop('Next-inspection component pressure psi'),
         ) if value is not None), None)
         trace = row.get('outputs', {}).get('trace', {}).get('mawp_MPa', {})
         record['Current pressure (psi)'] = next((value for value in (
-            record['Screening draft current pressure psi'], progress.get('bend_pressure_psi'),
+            progress.get('bend_pressure_psi'),
             progress.get('qualified_current_pressure_psi'),
             pressure_psi(row.get('mawp_MPa')) if trace.get('horizon_basis') == 'current_measurement' else None,
         ) if value is not None), None)
@@ -107,8 +106,6 @@ def review_rows(result):
             record['Result'] = 'Draft straight-pipe screening'
             for label, field in (
                 ('Remaining life (years)', 'remaining_life_years'),
-                ('Next inspection', 'due_date'),
-                ('Inspection interval (years)', 'interval_years'),
                 ('Pressure thickness mm', 'pressure_wall_mm'),
                 ('Required thickness mm', 'required_wall_mm'),
                 ('CR used mm/year', 'rate_mm_year'),
@@ -189,6 +186,91 @@ def workbook_bytes(result):
             if row_index % 2 == 0:
                 cell.fill = PatternFill('solid', fgColor='EFF5F5')
     sheet.auto_filter.ref = f'A2:{get_column_letter(sheet.max_column)}{sheet.max_row}'
+    from evaluator.engineering.draft import INPUT_DETAILS, substitute_formula
+
+    trace_sheet = workbook.create_sheet('Calculation trace')
+    trace_sheet.append(['Location', 'Method', 'Input or check', 'Value', 'Unit', 'Source or reason', 'Equation with inputs'])
+    trace_sheet.freeze_panes = 'C2'
+    for row in result['rows']:
+        if not row.get('current_id'):
+            continue
+        method = row.get('rule')
+        location = row['location']
+        trace = row.get('input_trace') or {}
+        profile = row.get('profile') or {}
+        if trace.get('history', {}).get('pairing_basis'):
+            trace_sheet.append([location, method, 'UT pair basis', None, None, trace['history']['pairing_basis']])
+        if trace.get('adopted_rate_reference'):
+            trace_sheet.append([location, 'Adopted rate review', trace.get('rate_basis'),
+                                row.get('adopted_rate_mm_year'), 'mm/year', trace['adopted_rate_reference']])
+        if trace.get('assumed_rate_reference'):
+            trace_sheet.append([location, method, 'Assumed CR (no confirmed history)',
+                                row.get('adopted_rate_mm_year'), 'mm/year', trace['assumed_rate_reference']])
+        for role in ('previous', 'current'):
+            trace_sheet.append([location, method, f'{role.title()} UT', row.get(f'{role}_thickness_mm'), 'mm',
+                                '!'.join(filter(None, (row.get(f'{role}_sheet'), row.get(f'{role}_cell'))))])
+        for key, field in profile.get('fields', {}).items():
+            if field.get('value') in (None, ''):
+                continue
+            origin = field.get('source_record') or field
+            cell = '!'.join(filter(None, (profile.get('sheet'), origin['cell']))) if origin.get('cell') else None
+            source = ' · '.join(filter(None, (field.get('kind'), field.get('basis'), cell)))
+            trace_sheet.append([location, method, key, field['value'], field.get('unit'), source])
+        for key, value in (trace.get('design_inputs') or {}).items():
+            symbol, label, unit, expected_source = INPUT_DETAILS.get(key, (key, key, '', 'Saved component inputs'))
+            evidence = (trace.get('normalized_design') or {}).get(key) or {}
+            source = evidence.get('reference') or (evidence.get('source') or {}).get('basis') or expected_source
+            trace_sheet.append([location, method, f'{symbol} · {label}', value, unit, source])
+        for check in trace.get('pressure_checks', []):
+            trace_sheet.append([location, check['rule'], check['formula'], check.get('value'),
+                                check.get('unit'), check.get('source_reference'), substitute_formula(check)])
+        if row.get('row7'):
+            inputs = trace.get('inputs') or {}
+            pressure, diameter, stress = (inputs.get(key) for key in ('pd_psi', 'od_in', 's_allow_psi'))
+            substitutions = None
+            if all(value is not None for value in (pressure, diameter, stress)):
+                substitutions = f'{pressure} × {diameter} × 25.4 / (2 × {stress} + 0.8 × {pressure})'
+            trace_sheet.append([location, method, 'P × OD × 25.4 / (2 × S + 0.8 × P)',
+                                row.get('pressure_thickness_mm'), 'mm', 'Workbook Row 7 · E = 1, W = 1, Y = 0.4',
+                                substitutions])
+        screen = (row.get('fitting_progress') or {}).get('straight_pipe_screen') or {}
+        if screen.get('due_date'):
+            trace_sheet.append([location, 'API 570 class screening', 'Draft planning date', screen['due_date'], None,
+                                screen['schedule_basis'], 'MIN(screening remaining life / 2, class UT cap) from current UT date'])
+        for issue in row.get('issues', []):
+            trace_sheet.append([location, method, 'Review item', None, None, issue])
+        output_issues = (row.get('outputs') or {}).get('issues') or {}
+        for output, issues in output_issues.items():
+            for issue in issues:
+                trace_sheet.append([location, method, output, None, None, issue])
+    for cell in trace_sheet[1]:
+        cell.fill = PatternFill('solid', fgColor='223D46')
+        cell.font = Font(bold=True, color='FFFFFF')
+    for column, width in zip('ABCDEFG', (32, 28, 42, 22, 16, 64, 60), strict=True):
+        trace_sheet.column_dimensions[column].width = width
+    for cells in trace_sheet.iter_rows(min_row=2):
+        for cell in cells:
+            if isinstance(cell.value, str):
+                cell.data_type = 's'
+    trace_sheet.auto_filter.ref = trace_sheet.dimensions
+
+    coverage_sheet = workbook.create_sheet('Reading coverage')
+    fields = ('side', 'state', 'reason', 'source', 'sheet', 'cell', 'date', 'original', 'used', 'unit', 'observation_id')
+    coverage_sheet.append(['Side','Match status','Reason','Workbook SHA-256','Sheet','Cell','Date',
+                           'Original value','Used value','Unit','Observation ID'])
+    for record in result.get('coverage', []):
+        coverage_sheet.append([record.get(key) for key in fields])
+        for cell in coverage_sheet[coverage_sheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = 's'
+    coverage_sheet.freeze_panes = 'D2'
+    coverage_sheet.auto_filter.ref = coverage_sheet.dimensions
+    for cell in coverage_sheet[1]:
+        cell.fill = PatternFill('solid', fgColor='223D46')
+        cell.font = Font(bold=True, color='FFFFFF')
+    for column, width in zip('ABCDEFGHIJK', (14, 22, 67, 66, 30, 10, 16, 17, 17, 12, 41), strict=True):
+        coverage_sheet.column_dimensions[column].width = width
+
     output = BytesIO()
     workbook.save(output)
     return output.getvalue()

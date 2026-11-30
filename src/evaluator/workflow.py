@@ -22,7 +22,11 @@ from evaluator.storage.database import connection
 _LOCK = threading.RLock()
 TABLES = ('readings', 'workbook_sheets', 'sheet_dates', 'wf_comparisons', 'wf_evaluations', 'wf_designs', 'reading_overrides', 'campaign_dates', 'imported_sheets', 'wf_profiles', 'wf_profile_imports', 'wf_batch_settings', 'wf_batches', 'wf_templates', 'wf_campaign_sets','wf_match_identity', 'wf_tank_assessments', 'wf_pipeline_assessments', 'wf_vessel_assessments')
 
-def tracked(label, *, inputs=True, undoable=True):
+class ProjectRevisionConflict(ValueError):
+    pass
+
+
+def tracked(label, *, inputs=True, undoable=True, sheet_scoped=False):
     def decorate(fn):
         @wraps(fn)
         def wrapped(self, *args, **kwargs):
@@ -30,7 +34,8 @@ def tracked(label, *, inputs=True, undoable=True):
             args_by_name=inspect.signature(fn).bind(self,*args,**kwargs).arguments
             actor=args_by_name.get('reviewer','local reviewer')
             reason=args_by_name.get('justification',args_by_name.get('reason',args_by_name.get('note','')))
-            with self.workflow.change(label, inputs=inputs, undoable=undoable, expected=expected, actor=actor, reason=reason, affected_source=args_by_name.get('source_id')):
+            with self.workflow.change(label, inputs=inputs, undoable=undoable, expected=expected, actor=actor, reason=reason, affected_source=args_by_name.get('source_id'),
+                                      affected_sheet=args_by_name.get('sheet_name') if sheet_scoped else None):
                 return fn(self, *args, **kwargs)
         return wrapped
     return decorate
@@ -98,17 +103,20 @@ class Workflow:
         return snapshot
 
     @contextmanager
-    def change(self, label, *, inputs=True, undoable=True, expected=None, actor='local reviewer', reason='', affected_source=None):
+    def change(self, label, *, inputs=True, undoable=True, expected=None, actor='local reviewer', reason='', affected_source=None, affected_sheet=None):
         with _LOCK, connection(self.path) as db:
             if not db.in_transaction: db.execute('BEGIN IMMEDIATE')
             rev = self.revision()
-            if expected is not None and int(expected) != rev: raise ValueError('Project changed. Refresh the preview before applying this action.')
+            if expected is not None and int(expected) != rev: raise ProjectRevisionConflict('Project changed. Review the latest sheet before applying this action.')
             before = json.dumps(self._snapshot(db)) if undoable else None
             if inputs and affected_source is not None:
                 affected=[]
                 for stored in db.execute('SELECT id,payload FROM wf_comparisons').fetchall():
                     comp=json.loads(stored['payload'])
-                    if affected_source in {comp['baseline'][0],comp['current_selection'][0]}: affected.append(stored['id'])
+                    selections = (comp['baseline'], comp['current_selection'])
+                    if any(selection[0] == affected_source and
+                           (affected_sheet is None or selection[1] == affected_sheet) for selection in selections):
+                        affected.append(stored['id'])
                 for cid in affected:
                     db.execute('UPDATE wf_comparisons SET stale=1 WHERE id=?',(cid,))
                     self._stale_comparison_results(db,cid)
@@ -234,7 +242,7 @@ class Workflow:
             rebuilt=self.compare(*old['baseline'],*old['current_selection'],old['asset'],old['lifecycle'],
                                  old['continuity'],actor,reason,expected_revision=expected_revision)
             rebuilt['rebuilt_from']=comparison_id
-            for key in ('baseline_per_location','baseline_label','selected_ut_only','straight_pipe_fitting_screen'):
+            for key in ('baseline_per_location','baseline_label','selected_ut_only','straight_pipe_fitting_screen','cross_sheet'):
                 if key in old:rebuilt[key]=old[key]
             db.execute('UPDATE wf_comparisons SET payload=? WHERE id=?',(json.dumps(rebuilt),rebuilt['id']))
             return rebuilt

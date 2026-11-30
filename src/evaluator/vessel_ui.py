@@ -33,12 +33,14 @@ def page(service, form=None, error=''):
     content = ('<section><h1>Vessel assessments</h1><h2>Next-inspection MAWP</h2>'
                '<p>Enter reviewed component pressures for the same date and service conditions. '
                'Use elevations measured from a common reference. Enter zero specific gravity for dry service.</p>'
+               '<p><a href="/codes?code=viii#sample-calculator">Open the VIII-1 component calculator</a></p>'
                f'<form method="post" action="/vessels"><input type="hidden" name="revision" value="{service.workflow.revision()}">'
                f'{fields}{"".join(rows)}'
                '<label><input type="checkbox" name="reviewed" value="yes" required> '
                'I reviewed the pressure basis, liquid head and coverage of every potentially governing component.</label>'
                '<button>Save vessel assessment</button></form></section>'
-               f'<section id="saved-vessels"><h2>Saved vessel assessments</h2>{records}</section>')
+               f'<section id="saved-vessels"><h2>Saved vessel assessments</h2>'
+               f'{records or "<p>Saved vessel assessments will appear here.</p>"}</section>')
     return shell('Vessel assessments', content, notice=error, active='/vessels')
 
 

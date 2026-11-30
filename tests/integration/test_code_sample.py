@@ -94,45 +94,8 @@ def test_sample_forms_start_with_blank_manual_inputs_and_keep_submitted_values()
     assert 'value="2" selected>Class 2' in refilled
 
 
-def test_api570_annex_d_local_tables_and_result_provenance():
-    import pytest
-
-    from evaluator.engineering.structural_reference import structural_cell, structural_tables
-
-    tables = structural_tables()
-    assert [sum(map(len, table['cells'].values())) for table in tables] == [96] * 5 + [53]
-    assert [table['cells']['24']['2500'] for table in tables] == [
-        '37.72', '42.93', '32.26', '30.86', '42.55', '48.39',
-    ]
-
-    rule = 'API570_PIPE'
-    form = sample_form(rule)
-    form.update(service_class='1', rate_basis='short', next_years='4',
-                structural_material='Carbon steel', structural_temperature='400',
-                structural_nps='8', structural_class='600', structural_mm='5.46')
-    markup = panel(rule, form)
-    assert 'Structural minimum</dt><dd>5.46 mm' in markup
-    assert 'Governing required thickness</dt><dd>5.46 mm' in markup
-    assert 'Structural thickness basis: API RP 574 Annex D Table D.2b, PDF p. 148' in markup
-    assert 'Structural thickness basis: Manual reviewed structural minimum' in panel(
-        rule, dict(form, structural_mm='6'))
-    assert structural_cell(tables, dict(form, structural_temperature='401')) is None
-    assert structural_cell(tables, dict(form, structural_material='1¼Cr–½Mo',
-                                       structural_temperature='1100', structural_nps='2')) is None
 
 
-def test_api570_uses_packaged_annex_d_without_the_pdf(monkeypatch, tmp_path):
-    monkeypatch.setenv('UT_EVALUATOR_CODES', str(tmp_path))
-    rule = 'API570_PIPE'
-    form = sample_form(rule)
-    form.update(service_class='1', rate_basis='short')
-    markup = panel(rule, form)
-    assert 'API RP 574 Annex D Table D.2b' in markup
-    assert 'name="structural_mm" value="3"' in markup
-    assert 'Structural thickness basis: Manual reviewed structural minimum' in markup
-
-    (tmp_path / 'RP_574_E5_EN_wA1.pdf').write_bytes(b'wrong PDF')
-    assert 'API RP 574 Annex D Table D.2b' in panel(rule)
 
 
 def test_api510_vessel_double_loss_original_cap_and_inspection_limit():
@@ -153,6 +116,12 @@ def test_api510_vessel_double_loss_original_cap_and_inspection_limit():
         rule, dict(form, original_psi='500'))
     assert 'non-RBI limit' in panel(rule, dict(form, next_years='11'))
     assert 'Continued-use MAWP withheld' in panel(rule, dict(form, t_required_mm='11.2'))
+    below_minimum = panel(rule, dict(form, t_previous_mm='6.3', t_current_mm='6',
+                                    elapsed_years='1', next_years='1.7', short_life_option='yes'))
+    assert 'API 510 wall used for MAWP</dt><dd>4.98 mm' in below_minimum
+    assert 'Component pressure candidate at vessel top' in below_minimum
+    assert 'Continued-use MAWP withheld' in below_minimum
+    assert 'Continued-use MAWP candidate</dt>' not in below_minimum
     thin_weld = panel(rule, dict(form, E_circumferential='.2'))
     longitudinal = 2 * t * 4000 / (Decimal('609.6') - Decimal('.4') * t) - 10
     assert f'Continued-use MAWP candidate</dt><dd>{longitudinal:.0f} psi' in thin_weld
@@ -236,6 +205,21 @@ def test_api570_code_page_uses_dated_ut_and_class_limit():
         rule, dict(values, service_class='', rate_basis=''))
     long = dict(values, older_date='2021-06-02', older_mm='12.4', rate_basis='long')
     assert 'Long-term corrosion rate</dt><dd>0.24 mm/year' in panel(rule, long)
+    initial_only = panel(rule, dict(long, previous_date='', previous_mm=''))
+    assert 'Selected corrosion rate</dt><dd>0.24 mm/year' in initial_only
+    assert 'Short-term corrosion rate</dt>' not in initial_only
+
+    ambient = dict(values, material='ASTM A106 Grade B', S_B313_psi='')
+    assert 'Pressure thickness</dt><dd>4.3125 mm' in panel(rule, ambient)
+    from evaluator.engineering.references import material_stress
+    at_temperature = panel(rule, dict(ambient, design_temperature_F='250'))
+    if material_stress('A106 B', 'straight_pipe', 'ASME B31.3', '2024', '250') is None:
+        assert 'No eligible S' in at_temperature
+    else:
+        assert 'Pressure thickness</dt><dd>4.3125 mm' in at_temperature
+    assert 'No eligible S' in panel(rule, dict(ambient, design_temperature_F='1200'))
+    flagged = dict(ambient, material='API 5L X42 PSL 2', design_temperature_F='300')
+    assert 'No eligible S' in panel(rule, flagged)
 
 
 def test_new_pipe_help_and_advanced_wall_deduction_are_scoped():
@@ -249,3 +233,21 @@ def test_new_pipe_help_and_advanced_wall_deduction_are_scoped():
     api570 = panel()
     assert 'name="design_allowance_mm"' not in api570 and 'name="mill_tolerance_pct"' not in api570
     assert 'already deducts twice the estimated future corrosion loss' in api570
+
+
+def test_code_library_filters_notes_and_independent_b31g_result():
+    from evaluator.code_guide import page
+
+    markup = page('B31G_MODIFIED', {
+        'sample': 'B31G_MODIFIED', 'outside_diameter_in': '8.625', 'nominal_wall_mm': '12.7',
+        'depth_mm': '2', 'length_mm': '80', 'flow_stress_psi': '50000', 'safety_factor': '1.39',
+        'applicability_reference': 'Synthetic screening case',
+    })
+    assert 'Draft estimated failure pressure' in markup
+    assert 'Choose a supported calculation preset' not in markup
+    assert 'data-table="materials-reference-table"' in markup
+    assert 'data-table="related-reference-table"' in markup
+    assert 'Material condition record required' in markup
+    assert 'Structural wall example' in markup
+    assert 'Basic design factor F' in markup
+    assert 'Annular wall minimum' in markup

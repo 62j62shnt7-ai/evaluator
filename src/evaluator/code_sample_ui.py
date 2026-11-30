@@ -9,7 +9,7 @@ from evaluator.engineering.reference_rules import (
     LIQUID_PIPE_SMYS, LIQUID_PIPE_SMYS_REFERENCE, LIQUID_WELD_FACTORS, LIQUID_WELD_REFERENCE,
 )
 from evaluator.inspection_time import elapsed_days
-from evaluator.engineering.references import dimensions, material_stresses
+from evaluator.engineering.references import AMBIENT_TEMPERATURE_F, dimensions, material_stress, material_stresses
 from evaluator.engineering.structural_reference import CLASSES, LOOKUP_FIELDS, NPS, structural_cell, structural_tables
 from evaluator.engineering.draft import FORMULAS, REFERENCES, evaluate
 from evaluator.tanks import calculate as calculate_tank
@@ -150,6 +150,37 @@ def _code_picker(rule):
             '<script defer src="/assets/code-sample.js"></script>')
 
 
+def _stress_context(rule):
+    method = PIPE_RULES[0] if rule in {'API570_PIPE', 'API570_DATED'} else API510_FORMS.get(rule, rule)
+    context = STRESS_CONTEXTS.get(method)
+    if context is None:
+        return None
+    code, edition, product, target = context
+    geometry = {
+        'VIII_UG27_HOOP': 'cylindrical_shell',
+        'VIII_UG32_ELLIP': 'ellipsoidal_head_2to1',
+        'VIII_UG32_TORI': 'standard_torispherical_head',
+    }.get(method, 'straight_pipe')
+    return dict(code_family=code, code_edition=edition, product_form=product, geometry=geometry), _form_key(target)
+
+
+def _with_resolved_stress(rule, values):
+    context = _stress_context(rule)
+    if not context:
+        return values
+    basis, target = context
+    if values.get(target) or not values.get('material'):
+        return values
+    temperature = values.get('design_temperature_F') or AMBIENT_TEMPERATURE_F
+    row = material_stress(
+        values['material'], basis['geometry'], basis['code_family'], basis['code_edition'],
+        temperature, basis['product_form'], material_thickness_mm=values.get('material_thickness_mm'),
+    )
+    if row is None:
+        raise ValueError(f'No eligible S for the selected material at {temperature} °F. Check the material thickness and temperature, or enter reviewed S.')
+    return dict(values, **{target: row['S_allow_psi']})
+
+
 def _reference_controls(rule, submitted, annex_tables=(), annex_error=''):
     values = submitted or {}
     data = {'selection': {key: values.get(key, '') for key in (
@@ -171,20 +202,20 @@ def _reference_controls(rule, submitted, annex_tables=(), annex_error=''):
         select('nps', 'Nominal pipe size (NPS)')
         if rule != 'API570_DATED':
             select('schedule', 'Pipe schedule')
-    stress_rule = PIPE_RULES[0] if rule in {'API570_PIPE', 'API570_DATED'} else API510_FORMS.get(rule, rule)
-    if stress_rule in STRESS_CONTEXTS:
-        code, edition, product, target = STRESS_CONTEXTS[stress_rule]
-        select('material', f'Material · {code} {edition} · {product}')
-        select('temperature', 'Exact design temperature from table')
-        data['stressTarget'] = _form_key(target)
-        data['stresses'] = [
-            dict(material=row['material'], temperature=row['temperature_F'],
-                 label=f"{row['temperature_C']} °C ({row['temperature_F']} °F)" if row.get('temperature_C')
-                 else f"{row['temperature_F']} °F", reference=row['reference'],
-                 stress=row.get('S_allow_psi') or str(convert(row['S_allow_MPa'], 'MPa', 'psi')))
-            for row in material_stresses()
-            if (row['code_family'], row['code_edition'], row['product_form']) == (code, edition, product)
-        ]
+    context = _stress_context(rule)
+    if context:
+        basis, target = context
+        select('material', f"Material · {basis['code_family']} {basis['code_edition']} · {basis['product_form']}")
+        controls.append(field('design_temperature_F', 'Design metal temperature (°F, blank uses 25 °C / 77 °F)',
+                              values.get('design_temperature_F', ''), 'number', False))
+        if basis['product_form'] == 'plate':
+            controls.append(field('material_thickness_mm', 'Material section thickness (mm, where required)',
+                                  values.get('material_thickness_mm', ''), 'number', False))
+        data['stressLookup'] = dict(basis=basis, target=target, ambient=AMBIENT_TEMPERATURE_F, materials=sorted({
+            row['material'] for row in material_stresses()
+            if (row['code_family'], row['code_edition'], row['product_form']) ==
+               (basis['code_family'], basis['code_edition'], basis['product_form'])
+        }))
     if rule == PIPE_RULES[1]:
         select('liquid_weld', 'Pipe specification, grade and weld type · B31.4')
         select('material', 'Pipe grade for SMYS · confirm against material records')
@@ -194,6 +225,8 @@ def _reference_controls(rule, submitted, annex_tables=(), annex_error=''):
         }
         data['liquidWeld'] = dict(values=LIQUID_WELD_FACTORS, reference=LIQUID_WELD_REFERENCE['reference'])
     if rule == PIPE_RULES[2]:
+        if submitted is None:
+            data['selection']['temperature'] = AMBIENT_TEMPERATURE_F
         select('material', 'API 5L grade · ASME B31.8 2025')
         select('product_form', 'Steel pipe product form')
         select('temperature', 'Design temperature from table')
@@ -203,8 +236,8 @@ def _reference_controls(rule, submitted, annex_tables=(), annex_error=''):
                     for grade, psi in GAS_5L_SMYS_PSI.items()},
             forms=sorted(GAS_5L_FORMS),
             gradeForms={f'API 5L {grade}': forms for grade, forms in GAS_5L_GRADE_FORMS.items()},
-            temperatures={str(t): str(gas_temperature_factor(t)) for t in (250, 300, 350, 400, 450)},
-            classes=GAS_BASIC_CLASS_F,
+            temperatures={str(t): str(gas_temperature_factor(t)) for t in (AMBIENT_TEMPERATURE_F, 250, 300, 350, 400, 450)},
+            ambient=AMBIENT_TEMPERATURE_F, classes=GAS_BASIC_CLASS_F,
             smys_reference=GAS_SMYS_REFERENCE['reference'],
             temperature_reference=GAS_TEMPERATURE_REFERENCE['reference'],
             class_reference=GAS_CLASS_REFERENCE['reference'],
@@ -332,13 +365,14 @@ def _inspection_result(geometry, inputs):
                 note = 'The component pressure candidate does not exceed the entered static head.'
             else:
                 entries.extend([('Component pressure candidate at vessel top', at_top, 'psi'),
-                                ('Original vessel MAWP cap', original, 'psi'),
-                                ('Continued-use MAWP candidate', min(at_top, original), 'psi')])
+                                ('Original vessel MAWP cap', original, 'psi')])
+                if net < required:
+                    note = 'The MAWP calculation wall is below the reviewed required wall.'
+                else:
+                    entries.append(('Continued-use MAWP candidate', min(at_top, original), 'psi'))
     warning = f'<p class="warn">{E(note)} Continued-use MAWP withheld.</p>' if note else ''
-    if not note and net < required:
-        warning = '<p class="warn">The MAWP calculation wall is below the reviewed required wall. Review governing load limits.</p>'
     return ('<div class="sample-result" role="status"><h3>Draft API 510 vessel assessment</h3>'
-            f'<dl>{_result_rows(entries)}</dl>{warning}'
+            f'{warning}<dl>{_result_rows(entries)}</dl>'
             '<p>API 510 11th edition §§6.5.1.1, 7.2.1 and 7.3.1–7.3.4 (PDF pp. 44, 51–52). '
             'The selected component uses measured wall minus twice the estimated loss. '
             'The vessel rating also depends on the remaining components and applicable load checks.</p>'
@@ -675,11 +709,11 @@ def panel(sample='', submitted=None):
         try:
             if sample not in PRESETS:
                 raise ValueError('Choose a supported calculation preset.')
-            inputs = dict(submitted)
+            inputs = dict(_with_resolved_stress(rule, submitted))
             for key, label, _ in fields:
                 form_key = _form_key(key)
                 if form_key != key:
-                    raw = submitted.get(form_key, '')
+                    raw = inputs.get(form_key, '')
                     if not raw:
                         raise ValueError(f'Enter {_form_label(key, label)}.')
                     units = ('in', 'mm') if key == 'D_outside_mm' else ('psi', 'MPa')
@@ -722,23 +756,27 @@ def _dated_pipe_inputs(values):
     if missing:
         raise ValueError(f'Choose {" and ".join(missing)} in API 570 inspection basis.')
     inputs = dict(values, measured_mm=values.get('current_mm'))
-    readings = []
+    readings = {}
     for key, label in API570_UT:
         day, wall = values.get(f'{key}_date'), values.get(f'{key}_mm')
         if bool(day) != bool(wall) or (key == 'current' and not day):
             raise ValueError(f'Enter both the UT date and reading for {label.lower()}.')
         if day:
-            readings.append((day, _positive(wall, f'{label} UT reading')))
-    for (start, _), (end, _) in zip(readings, readings[1:]):
+            readings[key] = (day, _positive(wall, f'{label} UT reading'))
+    ordered = list(readings.values())
+    for (start, _), (end, _) in zip(ordered, ordered[1:]):
         if elapsed_days(start, end, 365) <= 0:
             raise ValueError('UT dates must increase from left to right.')
-    current_date = readings[-1][0]
-    if len(readings) >= 2:
-        previous, wall = readings[-2]
-        inputs.update(previous_mm=str(wall), elapsed_years=str(Decimal(elapsed_days(previous, current_date, 365)) / 365))
-    if len(readings) >= 3:
-        initial, wall = readings[0]
-        inputs.update(initial_mm=str(wall), long_years=str(Decimal(elapsed_days(initial, current_date, 365)) / 365))
+    current_date, _ = readings['current']
+    for slot, thickness_key, years_key in (
+        ('previous', 'previous_mm', 'elapsed_years'), ('older', 'initial_mm', 'long_years'),
+    ):
+        inputs.pop(thickness_key, None)
+        inputs.pop(years_key, None)
+        if slot in readings:
+            day, wall = readings[slot]
+            inputs[thickness_key] = str(wall)
+            inputs[years_key] = str(Decimal(elapsed_days(day, current_date, 365)) / 365)
     for key, form_key, original, target, label in (
         ('P_MPa', 'P_psi', 'psi', 'MPa', 'Design pressure'),
         ('D_outside_mm', 'D_outside_in', 'in', 'mm', 'Outside diameter'),
@@ -758,7 +796,7 @@ def _api570_panel(submitted):
     output = ''
     if submitted is not None:
         try:
-            output = _api570_result(_dated_pipe_inputs(values), tables)
+            output = _api570_result(_dated_pipe_inputs(_with_resolved_stress('API570_DATED', values)), tables)
         except (DecimalException, ValueError, TypeError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) else 'Complete the required numeric inputs.'
             output = f'<p class="warn" role="alert">{E(reason)}</p>'

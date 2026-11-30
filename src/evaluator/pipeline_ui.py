@@ -16,11 +16,18 @@ def page(service, form=None, error=''):
     fields = ''.join(f'<label>{label}<input name="{key}" value="{escape(corrosion_form.get(key, ""))}" {"required" if key != "depth_mm" else ""}></label>'
                      for key, label in labels.items())
     options = ['<option value="">Project only</option>']
-    for comparison in workflow.comparisons():
+    comparisons = workflow.comparisons()
+    corrosion_scope = corrosion_form.get('comparison_id', '')
+    reading_options = ['<option value="">Enter depth manually</option>']
+    for comparison in comparisons:
         ident = comparison['id']
         selected = ' selected' if form.get('comparison_id') == ident else ''
         options.append(f'<option value="{escape(ident)}"{selected}>{escape(comparison["asset"])}</option>')
-    observations = _ut_options(workflow, corrosion_form)
+        if not comparison.get('stale'):
+            selected = ' selected' if corrosion_scope == ident else ''
+            label = f'{comparison["asset"]} · {comparison["current_selection"][1]}'
+            reading_options.append(f'<option value="{escape(ident)}"{selected}>{escape(label)}</option>')
+    observations = _ut_options(workflow, corrosion_form, comparisons)
     saved = []
     for record in history(workflow):
         if record.get('assessment_type') == 'documented_limits':
@@ -49,20 +56,25 @@ def page(service, form=None, error=''):
                      f'<dl>{trace}</dl></details>'
                      f'<a href="/pipeline/results.csv?{query}">Download assessment CSV</a></article>')
     content = (f'<section><h1>Pipeline assessments</h1><h2>Modified B31G Level 1</h2>'
+               '<p>Use reviewed axial length, flow stress and safety factor from the defect assessment basis.</p>'
+               '<form action="/pipeline" method="get">'
+               f'<label>UT comparison<select name="comparison">{"".join(reading_options)}</select></label>'
+               '<button>Load current UT readings</button></form>'
                f'<form action="/pipeline" method="post"><input type="hidden" name="revision" value="{workflow.revision()}">'
-               f'<label>Linked UT comparison<select name="comparison_id">{"".join(options)}</select></label>{fields}{observations}'
+               f'<input type="hidden" name="comparison_id" value="{escape(corrosion_scope)}">{fields}{observations}'
                '<label><input type="checkbox" name="reviewed" value="yes" required> '
                'I reviewed the defect inputs and confirmed this method applies.</label>'
                '<button>Save pipeline assessment</button></form></section>'
                f'{_limit_form(workflow.revision(), options, form)}'
-               f'<section id="saved-pipeline"><h2>Saved pipeline assessments</h2>{"".join(saved)}</section>')
+               f'<section id="saved-pipeline"><h2>Saved pipeline assessments</h2>'
+               f'{"".join(saved) or "<p>Saved assessments will appear here.</p>"}</section>')
     return shell('Pipeline assessments', content, notice=error, active='/pipeline')
 
 
-def _ut_options(workflow, form):
+def _ut_options(workflow, form, comparisons):
     selected = form.get('comparison_id')
     options = ['<option value="">Enter depth manually</option>']
-    for comparison in workflow.comparisons():
+    for comparison in comparisons:
         if comparison['id'] != selected or comparison.get('stale'):
             continue
         for row in workflow._selection(*comparison['current_selection']):
@@ -73,9 +85,12 @@ def _ut_options(workflow, form):
             label = f"{row['sheet_name']}!{row['cell']} · {row['inspection_date']} · {wall} mm"
             chosen = ' selected' if form.get('ut_observation_id') == oid else ''
             options.append(f'<option value="{escape(oid)}"{chosen}>{escape(label)}</option>')
+    note = ('<p>This comparison has no eligible dated current readings in mm. '
+            'Refresh it in Inspection or enter the reviewed depth manually.</p>' if selected and len(options) == 1 else '')
     return (f'<label>Current UT record<select name="ut_observation_id">{"".join(options)}</select></label>'
             f'<label>Depth uncertainty (mm)<input name="ut_uncertainty_mm" value="{escape(form.get("ut_uncertainty_mm", ""))}"></label>'
-            '<p>Open Pipeline Assessments for a UT comparison to list its records. A linked reading supplies depth from nominal wall, remaining wall and uncertainty. Enter reviewed axial length separately.</p>')
+            '<p>A linked reading supplies defect depth from nominal wall, measured wall and depth uncertainty. '
+            'Leave manual depth blank when linking a reading.</p>' + note)
 
 
 def _limit_form(revision, options, form):

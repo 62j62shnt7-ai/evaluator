@@ -1,5 +1,5 @@
 """Packaged structural thickness examples from verified API RP 574 Annex D."""
-from evaluator.engineering.references import supplementary_tables
+from evaluator.engineering.references import material_token, supplementary_tables
 
 
 FILENAME = 'RP_574_E5_EN_wA1.pdf'
@@ -23,3 +23,18 @@ def structural_cell(tables, inputs):
             if value is not None:
                 return value, f"{table['reference']} · {material} · {temperature} °F · NPS {nps} · Class {pressure_class}"
     return None
+
+
+def pipe_structural_reference(material, nps, pressure_class, table_temperature):
+    """Resolve a selected Annex D example for a supported straight-pipe material."""
+    if material_token(material) not in {
+        'A106B', 'A53TYPESB', 'A3336', 'SA106B', 'API5LX52PSL1', 'API5LX52PSL2',
+    }:
+        return None
+    size = {'1/2': '0.5', '3/4': '0.75', '1 1/2': '1.5'}.get(str(nps), str(nps))
+    return structural_cell(structural_tables(), {
+        'structural_material': 'Carbon steel',
+        'structural_temperature': str(table_temperature),
+        'structural_nps': size,
+        'structural_class': str(pressure_class),
+    })

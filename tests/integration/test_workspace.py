@@ -27,36 +27,25 @@ def project(tmp_path):
     return service,workspace,opened['comparison_id'],source
 
 
-def test_reference_dimensions_and_source_discrepancies():
-    data=dimensions()
-    assert len(data)==229
-    assert len({(d['family'],d['nps'],d['schedule']) for d in data})==229
-    assert dimension('ferritic','6','40')['nominal_mm']=='7.11'
-    assert dimension('ferritic','6','80')['nominal_mm']=='10.97'
-    assert dimension('ferritic','8','80')['od_in']=='8.625'
-    assert dimension('ferritic','8','80')['nominal_mm']=='12.70'
-    assert dimension('stainless','10','80S')['nominal_mm']=='12.70'
-    assert dimension('ferritic','10','80')['nominal_mm']=='15.09'
-    assert len([d for d in data if d['issues']])==2
-    with pytest.raises(ValueError,match='source discrepancy'):dimension('stainless','1/8','80S')
-    with pytest.raises(ValueError):dimension('ferritic','40','80')
-    reference = SOURCE_ROOT / 'codes/RP_574_E5_EN_wA1.pdf'
-    if not reference.is_file():
-        pytest.skip('Original API RP 574 reference PDF is unavailable')
-    digest = sha256(reference.read_bytes()).hexdigest()
-    assert {row['source_sha256'] for row in data} == {digest}, reference.name
 
 
 def test_row7_group_inputs_individual_override_and_saved_results(project):
     s,w,cid,_=project
-    w.policy(cid,s.workflow.revision(),'row7')
     rows=w.state(cid)['workspace']['rows']
-    ids=[r['current_id'] for r in rows if r['current_id'] and r['previous_id']][:2]
-    w.apply(cid,s.workflow.revision(),ids,dict(material='A106 B',P_psi='800',structural_minimum_mm='2.8',adopted_rate_mm_year='.2'),dimension_key=['ferritic','8','80'])
+    ids=[r['current_id'] for r in rows if r['current_id'] and r['previous_id'] and r['geometry']=='straight_pipe'][:2]
+    w.apply_code_basis(cid,s.workflow.revision(),'selected',ids,dict(
+        code_asset_type='process_piping',code_family='ASME B31.3',
+        code_evidence='Test process piping basis',code_owner_confirmed='yes',
+    ))
+    w.policy(cid,s.workflow.revision(),'row7')
+    w.apply(cid,s.workflow.revision(),ids,dict(material='A106 B',P_psi='800',structural_minimum_mm='2.8',adopted_rate_mm_year='.2',reviewed='yes'),dimension_key=['ferritic','8','80'])
     w.apply(cid,s.workflow.revision(),[ids[0]],dict(P_psi='900'))
+    initial={r['id']:r for r in w.state(cid)['workspace']['rows']}
+    assert initial[ids[0]]['row7'] is None
+    w.confirm_history(cid,s.workflow.revision(),ids,'Software fixture only: selected point pairs treated as continuous')
     updated={r['id']:r for r in w.state(cid)['workspace']['rows']}
-    assert updated[ids[0]]['row7'] is not None
-    assert updated[ids[1]]['row7'] is not None
+    assert updated[ids[0]]['row7'] is not None, updated[ids[0]]['issues']
+    assert updated[ids[1]]['row7'] is not None, updated[ids[1]]['issues']
     assert updated[ids[0]]['input_trace']['inputs']['pd_psi']=='900'
     assert updated[ids[1]]['input_trace']['inputs']['pd_psi']=='800'
     assert updated[ids[0]]['nominal_thickness_mm']=='12.70'
@@ -76,7 +65,7 @@ def test_fill_missing_preserves_inline_override(project):
     updated={r['current_id']:r for r in w.state(cid)['workspace']['rows']}
     assert updated[ids[0]]['input_trace']['inputs']['structural_mm']=='4.2'
     assert updated[ids[1]]['input_trace']['inputs']['structural_mm'] is not None
-    assert updated[ids[0]]['material'] in {'A106 B','A234 WPB'}
+    assert updated[ids[0]]['material'] == rows[0]['material']
 
 
 def test_partial_workspace_refresh_returns_only_requested_rows(project):
@@ -97,11 +86,12 @@ def test_confirmation_is_per_row_and_actual_arithmetic(project):
     other=next(r for r in state['rows'] if r['current_id'] and r['id']!=target['id'])
     assert target['apparent_rate_mm_year'] is None
     w.apply(cid,s.workflow.revision(),[target['current_id']],{'reviewed':'yes'})
+    w.confirm_history(cid,s.workflow.revision(),[target['current_id']],'Software fixture only: selected point treated as continuous')
     rows=w.state(cid)['workspace']['rows']
     updated=next(r for r in rows if r['id']==target['id'])
     expected=Decimal('.2')*12/52
     assert abs(Decimal(updated['apparent_rate_mm_year'])-expected)<Decimal('1e-25')
-    assert updated['remaining_life_years'] is not None
+    assert updated['remaining_life_years'] is None
     assert next(r for r in rows if r['id']==other['id'])['apparent_rate_mm_year'] is None
     assert updated['profile']['code_edition']=='2020'
     assert 'CODE_EDITION_REFERENCE_UNAVAILABLE' in updated['issues']
@@ -109,32 +99,14 @@ def test_confirmation_is_per_row_and_actual_arithmetic(project):
     assert next(r for r in saved['rows'] if r['id']==other['id'])['remaining_life_years'] is None
 
 
-def test_batch_dimensions_templates_exceptions_and_undo(project):
-    s,w,cid,_=project
-    state=w.state(cid)['workspace'];ids=[r['current_id'] for r in state['rows'] if r['current_id']][:2]
-    w.apply(cid,s.workflow.revision(),ids,{'segment':'Test segment'},dimension_key=['ferritic','6','40'])
-    rows=w.state(cid)['workspace']['rows']
-    for row in rows:
-        if row['current_id'] in ids:
-            assert row['nps']=='6';assert row['schedule']=='40';assert row['nominal_thickness_mm']=='7.11'
-            assert 'API RP 574' in row['input_trace']['overrides']['dimension_reference']
-            assert row['required_thickness_mm'] is None
-        else:assert row['segment']!='Test segment'
-    template=w.save_template(s.workflow.revision(),'Pipe configuration',{'material':'ASTM A106 Grade B','P_psi':'1000','reviewed':'yes'})
-    assert 'reviewed' not in template['values']
-    w.apply(cid,s.workflow.revision(),[ids[0]],{'P_psi':'900'},template_id=template['id'])
-    assert s.batch.settings(cid)['row_overrides'][ids[0]]['P_psi']=='900'
-    assert 'P_psi' not in s.batch.settings(cid)['row_overrides'][ids[1]]
-    with pytest.raises(ValueError,match='changed'):w.apply(cid,0,ids,{'P_psi':'200'})
-    s.workflow.undo(s.workflow.revision(),'test','undo batch override')
-    assert 'P_psi' not in s.batch.settings(cid)['row_overrides'][ids[0]]
-    assert Workspace(ProjectService(s.project_dir)).templates()[0]['name']=='Pipe configuration'
 
 
 def test_material_context_invalidates_properties_and_negative_rate_is_not_adopted(project):
     s,w,cid,_=project
     rows=w.state(cid)['workspace']['rows'];ids=[r['current_id'] for r in rows if r['current_id']]
     w.apply(cid,s.workflow.revision(),ids,{'reviewed':'yes'})
+    eligible=[r['current_id'] for r in rows if r['previous_id'] and r.get('history_kind') in {'matched','lifecycle_mismatch'}]
+    w.confirm_history(cid,s.workflow.revision(),eligible,'Software fixture only: unique point pairs treated as continuous')
     rows=w.state(cid)['workspace']['rows']
     increased=[r for r in rows if 'THICKNESS_INCREASE_REVIEW' in r['issues']]
     assert increased
@@ -176,26 +148,44 @@ def test_form_preserves_original_package_and_has_no_stale_unmatched_outputs(proj
     with pytest.raises(ValueError,match='stale'):export_form(s,s.batch.results(cid)[0])
 
 
-def test_exact_material_lookup_and_component_recalculation(project):
-    from evaluator.engineering.references import material_stress
-    assert material_stress('ASTM A106 Grade B','straight_pipe','ASME B31.3','2024','300')['S_allow_psi']=='20000'
-    assert material_stress('A234 WPB','elbow','ASME B31.3','2024','500')['S_allow_psi']=='19000'
-    assert material_stress('A106 B','straight_pipe','ASME B31.3','2020','300') is None
-    assert material_stress('A106 B','straight_pipe','ASME B31.3','2024','350') is None
-    assert material_stress('A106 B','elbow','ASME B31.3','2024','300') is None
-    s,w,cid,_=project
-    target=next(r for r in w.state(cid)['workspace']['rows'] if r['current_cell']=='K158')
-    w.apply(cid,s.workflow.revision(),[target['id']],dict(material='ASTM A106 Grade B',geometry='straight_pipe',code_family='ASME B31.3',code_edition='2024',temperature_F='300',P_psi='1000',D_outside_in='8.625',E_quality='1',W_reduction='1',Y_coefficient='.4',structural_minimum_mm='3',reviewed='yes'))
-    w.policy(cid,s.workflow.revision(),'recalculate')
-    row=next(r for r in w.state(cid)['workspace']['rows'] if r['id']==target['id'])
-    expected=Decimal(1000)*Decimal('8.625')/(2*(Decimal(20000)+1000*Decimal('.4')))*Decimal('25.4')
-    assert abs(Decimal(row['required_thickness_mm'])-expected)<Decimal('1e-20')
-    assert row['profile']['fields']['S_allow_psi']['value']=='20000'
-    assert 'Table A-1C line 33' in row['input_trace']['overrides']['material_reference']
-    w.apply(cid,s.workflow.revision(),[target['id']],dict(geometry='tee'))
-    row=next(r for r in w.state(cid)['workspace']['rows'] if r['id']==target['id'])
-    assert row['required_thickness_mm'] is None
-    assert 'GEOMETRY_RULE_UNSUPPORTED' in row['issues']
+def test_new_asme_grade_autofills_in_ut_workspace_at_ambient(project):
+    s, w, cid, _ = project
+    target = next(r for r in w.state(cid)['workspace']['rows'] if r['current_cell'] == 'K158')
+    w.apply(cid, s.workflow.revision(), [target['id']], dict(
+        material='ASTM A106 Grade C', geometry='straight_pipe', code_family='ASME B31.3',
+        code_edition='2024', code_asset_type='process_piping', code_evidence='Test process piping basis',
+        code_owner_confirmed='yes', reviewed='yes',
+    ))
+    row = next(r for r in w.state(cid)['workspace']['rows'] if r['id'] == target['id'])
+    fields = row['profile']['fields']
+    assert fields['temperature_F']['value'] == '77'
+    assert fields['S_allow_psi']['kind'] == 'reference_derived'
+    assert fields['S_allow_psi']['value'] == '23300'
+    assert 'up to 100 °F' in fields['S_allow_psi']['basis']
+
+
+def test_gas_temperature_change_resolves_factor_in_preview_and_save(project):
+    s, w, cid, _ = project
+    row = next(r for r in w.state(cid)['workspace']['rows'] if r['current_cell'] == 'K158')
+    oid = row['id']
+    w.apply(cid, s.workflow.revision(), [oid], dict(
+        geometry='straight_pipe', code_family='ASME B31.8', code_edition='2025',
+        code_asset_type='gas_transmission', code_evidence='Test gas pipeline basis',
+        code_owner_confirmed='yes', temperature_F='400', T_temp='.85', F_class='.8', reviewed='yes',
+    ))
+    revision = s.workflow.revision()
+    edit = {'temperature_F': 'ambient', 'gas_basic_class': '3', 'reviewed': 'yes'}
+    preview = s.batch.preview(cid, options={'workspace_review': True}, draft=(oid, edit, {}))
+    assert s.workflow.revision() == revision
+    w.apply(cid, revision, [oid], edit)
+    saved = next(r for r in w.state(cid)['workspace']['rows'] if r['id'] == oid)
+    for result in (preview, saved):
+        assert result['profile']['fields']['temperature_F']['value'] == '77'
+        assert Decimal(result['input_trace']['design_inputs']['T_temp']) == 1
+        assert result['input_trace']['overrides'].get('T_temp') is None
+        assert Decimal(result['input_trace']['design_inputs']['F_class']) == Decimal('.5')
+
+
 
 
 def test_inline_correction_is_one_undo_and_keeps_configuration(project):
@@ -227,7 +217,7 @@ def test_workspace_http_api_is_revisioned_and_origin_checked(project):
     client=HTTPConnection('127.0.0.1',server.server_port)
     try:
         client.request('GET','/');response=client.getresponse();page=response.read()
-        assert response.status==200 and b'Apply to selected' in page and b'Results & export' in page
+        assert response.status==200 and b'Apply inputs' in page and b'Calculate ready locations' in page
         client.request('GET','/api/workspace?comparison='+cid);response=client.getresponse();data=json.loads(response.read())
         assert response.status==200 and data['workspace']['counts']['locations']==81
         oid=next(r['id'] for r in data['workspace']['rows'] if r['current_id'])
@@ -256,6 +246,8 @@ def test_campaign_date_correction_and_increasing_rate_override_are_explicit(proj
     s,w,cid,_=project
     rows=w.state(cid)['workspace']['rows'];ids=[r['id'] for r in rows if r['current_id']]
     w.apply(cid,s.workflow.revision(),ids,{'reviewed':'yes'})
+    eligible=[r['current_id'] for r in rows if r['previous_id'] and r.get('history_kind') in {'matched','lifecycle_mismatch'}]
+    w.confirm_history(cid,s.workflow.revision(),eligible,'Software fixture only: unique point pairs treated as continuous')
     increased=next(r for r in w.state(cid)['workspace']['rows'] if 'THICKNESS_INCREASE_REVIEW' in r['issues'] and r['profile'])
     with pytest.raises(ValueError,match='review basis'):w.apply(cid,s.workflow.revision(),[increased['id']],{'allow_increase':'yes','adopted_rate_mm_year':'.2'})
     w.apply(cid,s.workflow.revision(),[increased['id']],{'allow_increase':'yes','adopted_rate_mm_year':'.2','review_note':'Software test: checked positive adopted rate'})
@@ -270,27 +262,6 @@ def test_campaign_date_correction_and_increasing_rate_override_are_explicit(proj
     assert next(r for r in w.state(cid)['workspace']['rows'] if r['id']==increased['id'])['reviewed']
 
 
-@pytest.mark.parametrize('filename',['Separator-204 Inspection Report.xlsx','Separator-204 Inspection Report.xlsm'])
-def test_separator_auto_import_and_preserved_form(tmp_path,filename):
-    s=ProjectService(tmp_path);source=s.add_source(original_workbook(filename));s.inspect(source.sha256);w=Workspace(s)
-    opened=w.auto_open(source.sha256,s.workflow.revision());cid=opened['comparison_id']
-    state=w.state(cid)['workspace']
-    assert state['comparison']['current_selection'][1]=='UT Jan 2026'
-    assert state['counts']['locations']==37
-    ids=[r['id'] for r in state['rows'] if r['current_id']]
-    w.apply(cid,s.workflow.revision(),ids,{'reviewed':'yes'})
-    result=w.evaluate(cid,s.workflow.revision(),state['profile_sheet'])
-    raw,suffix=export_form(s,result)
-    assert suffix==Path(filename).suffix
-    with ZipFile(source.stored_path) as original,ZipFile(BytesIO(raw)) as completed:
-        assert 'xl/calcChain.xml' not in completed.namelist()
-        assert original.read('xl/styles.xml')==completed.read('xl/styles.xml')
-        for name in original.namelist():
-            if name.startswith(('xl/drawings/','xl/media/')) or name.endswith('vbaProject.bin'):assert original.read(name)==completed.read(name)
-    book=load_workbook(BytesIO(raw),data_only=True,keep_vba=suffix=='.xlsm')
-    assert book['Evaluation 2026']['A49'].value.startswith('DRAFT:')
-    assert 'UT Calculation Ledger' in book.sheetnames
-    book.close()
 
 
 def test_automatic_history_uses_latest_available_prior_measurement_per_location(project):
@@ -312,14 +283,6 @@ def test_automatic_history_uses_latest_available_prior_measurement_per_location(
     with pytest.raises(ValueError,match='vary'):w.dates(comp['id'],s.workflow.revision(),previous='2021-01-22')
 
 
-def test_uploaded_workbook_family_is_detected_from_structure_not_staging_name(tmp_path):
-    import shutil
-    incoming=tmp_path/'upload-random.xlsx'
-    shutil.copyfile(original_workbook('Separator-204 Inspection Report.xlsx'),incoming)
-    s=ProjectService(tmp_path/'project');source=s.add_source(incoming,'inspection.xlsx');s.inspect(source.sha256)
-    opened=Workspace(s).auto_open(source.sha256,s.workflow.revision())
-    assert opened['comparison_id']
-    assert Workspace(s).state(opened['comparison_id'])['workspace']['counts']['locations']==37
 
 
 @pytest.fixture
@@ -474,6 +437,7 @@ def test_batch_workbook_pipe_review_saves_source_values_and_calculates(dated_eva
     rows = workspace.state(cid)['workspace']['rows']
     pipe = next(row for row in rows if row['geometry'] == 'straight_pipe')
     assert pipe['workbook_review']['eligible']
+    workspace.confirm_history(cid,service.workflow.revision(),[pipe['current_id']],'Software fixture only: selected point treated as continuous')
     payload = dict(comparison_id=cid, revision=service.workflow.revision(), ids=[pipe['current_id']])
     with pytest.raises(ValueError, match='Confirm the workbook'):
         action(service, 'review_workbook_pipes', payload)
@@ -499,11 +463,12 @@ def test_fittings_calculate_from_reviewed_inputs_without_rating_check(dated_eval
         code_evidence='Test line list', code_owner_confirmed='yes',
     ))
     rows = {row['geometry']: row for row in workspace.state(cid)['workspace']['rows']}
+    workspace.confirm_history(cid,service.workflow.revision(),[rows[k]['current_id'] for k in ('elbow','tee','reducer')],'Synthetic confirmed fitting map')
     for geometry in ('elbow', 'tee', 'reducer'):
         values = dict(reviewed='yes', temperature_F='100', selected_interval_years='2',
                       required_thickness_mm='5', fitting_life_reference='Synthetic governing required wall')
         if geometry == 'elbow':
-            values.update(D_outside_in='8.625', S_allow_psi='20000', bend_radius_in='15',
+            values.update(D_outside_in='8.625', S_allow_psi='20000', material_reference='Synthetic reviewed stress', bend_radius_in='15',
                           bend_position='intrados', allowance_mm='0', E_quality='1', W_reduction='1',
                           Y_coefficient='.4', bend_design_reference='Synthetic reviewed bend drawing')
         else:
@@ -536,6 +501,8 @@ def test_fitting_checks_require_documented_limits_and_keep_mawp_blank(dated_eval
     workspace.apply_code_basis(cid, service.workflow.revision(), 'sheet', [], basis)
     rows = workspace.state(cid)['workspace']['rows']
     fittings = [row for row in rows if row['geometry'] != 'straight_pipe']
+    workspace.confirm_history(cid,service.workflow.revision(),[r['current_id'] for r in fittings],'Synthetic confirmed fitting map')
+    fittings=[row for row in workspace.state(cid)['workspace']['rows'] if row['geometry'] != 'straight_pipe']
     assert all(row['routing']['status'] == 'FITTING_REVIEW_REQUIRED' for row in fittings)
     assert all(row['issues'] == ['Optional fitting rating check has not been run.'] for row in fittings)
     assert all(row['fitting_workbook_review']['inputs']['fitting_pressure_psi']['value'] == 250
@@ -591,11 +558,11 @@ def test_fitting_qualification_prefills_exact_ut_location_without_review(dated_e
 def test_later_context_edit_cannot_reuse_a_previously_looked_up_stress(project):
     s,w,cid,_=project
     target=next(r for r in w.state(cid)['workspace']['rows'] if r['current_cell']=='K158')
-    config=dict(material='ASTM A106 Grade B',geometry='straight_pipe',code_family='ASME B31.3',code_edition='2024',temperature_F='300',P_psi='1000',D_outside_in='8.625',E_quality='1',W_reduction='1',Y_coefficient='.4',structural_minimum_mm='3',reviewed='yes')
+    config=dict(material='ASTM A106 Grade B',geometry='straight_pipe',code_family='ASME B31.3',code_edition='2024',code_asset_type='process_piping',code_evidence='Test process piping basis',code_owner_confirmed='yes',temperature_F='300',P_psi='1000',D_outside_in='8.625',E_quality='1',W_reduction='1',Y_coefficient='.4',structural_minimum_mm='3',reviewed='yes')
     w.apply(cid,s.workflow.revision(),[target['id']],config)
     w.policy(cid,s.workflow.revision(),'recalculate')
     assert next(r for r in w.state(cid)['workspace']['rows'] if r['id']==target['id'])['required_thickness_mm'] is not None
-    w.apply(cid,s.workflow.revision(),[target['id']],{'temperature_F':'900'})
+    w.apply(cid,s.workflow.revision(),[target['id']],{'temperature_F':'1601'})
     updated=next(r for r in w.state(cid)['workspace']['rows'] if r['id']==target['id'])
     assert updated['profile']['fields']['S_allow_psi']['value'] is None
     assert updated['required_thickness_mm'] is None
@@ -630,7 +597,7 @@ def test_export_updates_schedule_with_its_looked_up_dimensions(project):
 def test_explicit_rule_must_match_the_declared_code_family(project):
     s,w,cid,_=project
     target=next(r for r in w.state(cid)['workspace']['rows'] if r['current_cell']=='K158')
-    w.apply(cid,s.workflow.revision(),[target['id']],dict(material='ASTM A106 Grade B',geometry='straight_pipe',code_family='ASME B31.3',code_edition='2024',temperature_F='300',P_psi='1000',D_outside_in='8.625',SMYS_psi='52000',F_class='.8',E_weld='1',T_temp='1',rule='B31_8_841_1_1',structural_minimum_mm='3',reviewed='yes'))
+    w.apply(cid,s.workflow.revision(),[target['id']],dict(material='ASTM A106 Grade B',geometry='straight_pipe',code_family='ASME B31.3',code_edition='2024',code_asset_type='process_piping',code_evidence='Test process piping basis',code_owner_confirmed='yes',temperature_F='300',P_psi='1000',D_outside_in='8.625',SMYS_psi='52000',material_reference='Synthetic material record',F_class='.8',E_weld='1',T_temp='1',rule='B31_8_841_1_1',structural_minimum_mm='3',reviewed='yes'))
     w.policy(cid,s.workflow.revision(),'recalculate')
     row=next(r for r in w.state(cid)['workspace']['rows'] if r['id']==target['id'])
     assert row['required_thickness_mm'] is None

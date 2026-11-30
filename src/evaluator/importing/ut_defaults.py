@@ -24,6 +24,29 @@ class UTTableIndex:
                     self.columns[int(match[2])].append((match[1], heading))
 
 
+def literal_material(table, cell):
+    """Return a unique literal grade on this UT row with its exact cell."""
+    row = int(re.search(r'\d+', cell)[0])
+    section = bisect_left(table.headers, row)
+    if not section:
+        return None
+    candidates = []
+    for column, heading in table.columns[table.headers[section - 1]]:
+        if heading not in {'MAT', 'MATERIAL', 'MATERIALGRADE'}:
+            continue
+        address = f'{column}{row}'
+        datum = table.cells.get(address, {})
+        value = datum.get('value')
+        if datum.get('formula') or not isinstance(value, str):
+            continue
+        value = value.strip()
+        if value.upper() not in {'', 'NA', 'N/A', '-', 'UNKNOWN'}:
+            candidates.append({'value': value, 'cell': address})
+    if candidates and len({item['value'].casefold() for item in candidates}) == 1:
+        return candidates[0]
+    return None
+
+
 def defaults(snapshot, cell, band, *, sources=None):
     table = snapshot if isinstance(snapshot, UTTableIndex) else UTTableIndex(snapshot)
     row = int(re.search(r'\d+', cell)[0])

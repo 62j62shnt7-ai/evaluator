@@ -63,7 +63,7 @@ def test_tank_workspace_saves_exports_and_undoes(tmp_path):
         return response.status, response.read()
 
     try:
-        for path in ('/', '/tanks', '/codes'):
+        for path in ('/', '/tanks', '/tanks/forecast', '/pipeline', '/vessels', '/codes', '/codes/source-tables'):
             status, document = request('GET', path)
             assert status == 200
             assert b'class="integrity-desk"' in document
@@ -77,6 +77,9 @@ def test_tank_workspace_saves_exports_and_undoes(tmp_path):
         assert status == 400
         assert b'role="alert"' in document
         assert b'class="card tank-method" open' in document
+        assert b'name="tank" value="T-1"' in document
+        assert b'name="reason" value="Reviewed drawing and stress records"' in document
+        assert b'name="D_m" value="30"' in document
         assert request('POST', '/tanks', form)[0] == 303
         assert request('POST', '/tanks', form)[0] == 400
         shell = dict(form, **SHELL, method='api653_shell', scope='local')

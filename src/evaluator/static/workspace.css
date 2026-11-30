@@ -54,16 +54,12 @@
 /* Keep wide tables inside their card and make horizontal movement obvious. */
 .main-table{width:100%;min-width:0}
 .table-scroll{width:100%;min-width:0;max-height:min(calc(100vh - 355px),70vh);min-height:280px;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
-.table-scrollbar-row{display:flex;align-items:center;gap:9px;padding:3px 8px;background:#f4f8f7;border-bottom:1px solid var(--line);color:#687a80;font-size:10px;font-weight:650}
-.table-x-scroll{flex:1;height:20px;min-width:0;overflow-x:scroll;overflow-y:hidden;background:#e7efed;border-radius:5px;scrollbar-color:#789c98 #e7efed;scrollbar-width:auto;overscroll-behavior-x:contain}
-.table-x-scroll>div{height:1px}
 .table-scroll #locations td{vertical-align:top}
 .identity-actions{align-items:flex-start;flex-wrap:wrap}
 .identity-editor[open]{flex:1 0 100%;min-width:0}
 .identity-editor[open] .identity-fields{width:100%;max-width:280px}
 #locations .engineering-input{max-width:100%}
 #locations .material-cell > select{display:block;width:100%;max-width:190px}
-@media(max-width:760px){.table-scroll{max-height:60vh;min-height:240px}.table-scrollbar-row{gap:6px}.table-scrollbar-row>span{font-size:9px}}
 
 .live-assessment {
     background: #eef5f7;
@@ -140,21 +136,9 @@
 }
 #locations thead th { z-index: 3; }
 #locations thead :is(.pinned-results, :nth-child(-n+2)) { z-index: 4; }
-#locations thead th:nth-child(n+4) { scroll-snap-align: start; }
 #locations .pinned-results {
     border-inline-end: 2px solid var(--line);
     box-shadow: none;
-}
-#tableScroll {
-    scroll-snap-type: x mandatory;
-    scroll-padding-inline: var(--grid-pinned, 340px) 0;
-}
-/* End padding lets the final data column align with the frozen edge as well. */
-.table-scroll::after {
-    content: '';
-    display: block;
-    width: calc(var(--grid-table-width, 0px) + var(--grid-end-padding, 0px));
-    height: 0;
 }
 .unified-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .unified-workspace .table-toolbar > label:has(#showEngineeringColumns) {
@@ -200,7 +184,7 @@
 .row-editor-panel {
     position: sticky;
     left: 8px;
-    width: min(720px, calc(var(--grid-width, 90vw) - 18px));
+    width: min(720px, calc(100cqw - 18px));
     padding: 14px;
     border: 1px solid #bad5ce;
     border-radius: 8px;
@@ -290,3 +274,19 @@
 }
 #calculationTable thead th:first-child { z-index: 2; }
 #calculationTable .calculation-number { text-align: right; }
+
+@media (max-width: 760px) {
+    .table-scroll { max-height: 60vh; min-height: 240px; }
+}
+
+.quick-calculation-inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .5rem .8rem; }
+.input-details { margin: .55rem 0; }
+.input-details > summary { cursor: pointer; font-weight: 650; }
+.code-defaults { font-size: .9rem; margin: .3rem 0; }
+#referencePreview { display: block; margin: .6rem 0; }
+#referencePreview small { opacity: .82; }
+#referencePreview button { margin: .35rem .35rem 0 0; }
+.input-warning { font-weight: 600; margin-top: .25rem; }
+
+.sheet-status { padding: .6rem .75rem; border-radius: .4rem; background: var(--mint); }
+.sheet-status.error { color: var(--red); background: #fff0ec; }

@@ -14,6 +14,7 @@ const workspace=()=>state?.workspace;
 function codeBasisStatus(row) {
     const labels = {
         ROUTE_SELECTED:'Calculation method available',
+        STRAIGHT_PIPE_SCREENING_ONLY:'Straight-pipe screen only',
         FITTING_REVIEW_REQUIRED:'Fitting rating check optional',
         FITTING_CHECK_AVAILABLE:'Fitting rating check available',
         SLEEVE_T_REVIEW_REQUIRED:'Sleeve-T assessment needed',
@@ -29,7 +30,9 @@ async function actionResponse(response) {
         throw Error(`The app returned an unexpected response (HTTP ${response.status}). Reload the page and try again.`);
     }
     const data = await response.json();
-    if (!response.ok) throw Error(data.error || `Request failed (HTTP ${response.status}).`);
+    if (!response.ok) throw Object.assign(Error(data.error || `Request failed (HTTP ${response.status}).`), {
+        code: data.code, revision: data.revision,
+    });
     return data;
 }
 function options(id,items,value,placeholder='Choose…'){const el=$(id);el.innerHTML=`<option value="">${esc(placeholder)}</option>`+items.map(([v,label])=>`<option value="${esc(v)}">${esc(label)}</option>`).join('');el.value=value||'';}
@@ -48,7 +51,7 @@ function navigate(next) {
     }
     if (next === 'calculations') showCalculations();
 }
-async function load(){const response=await fetch('/api/workspace'+(cid?'?'+new URLSearchParams({comparison:cid}):''));state=await response.json();if(!response.ok)throw Error(state.error);if(workspace()){cid=workspace().comparison.id;history.replaceState(null,'','/?'+new URLSearchParams({comparison:cid}));const valid=new Set(workspace().rows.map(r=>r.current_id));selected=new Set([...selected].filter(id=>valid.has(id)));}render();}
+async function load(){const response=await fetch('/api/workspace?'+new URLSearchParams({...(cid?{comparison:cid}:{}),fresh:String(Date.now())}), {cache:'no-store'});state=await response.json();if(!response.ok)throw Error(state.error);if(workspace()){cid=workspace().comparison.id;history.replaceState(null,'','/?'+new URLSearchParams({comparison:cid}));const valid=new Set(workspace().rows.map(r=>r.current_id));selected=new Set([...selected].filter(id=>valid.has(id)));}render();}
 async function workspaceRequest(name, payload) {
     const response = await fetch('/api/workspace/' + name, {
         method: 'POST',
@@ -58,10 +61,19 @@ async function workspaceRequest(name, payload) {
     return actionResponse(response);
 }
 
-async function action(name, payload = {}) {
+async function action(name, payload = {}, {retryWorksheet = false, conflictForm = null} = {}) {
     $('busy').hidden = false;
     try {
-        const data = await workspaceRequest(name, payload);
+        let data;
+        try {
+            data = await workspaceRequest(name, payload);
+        } catch (error) {
+            if (!retryWorksheet || name !== 'import' || error.code !== 'worksheet_revision_conflict'
+                    || !Number.isInteger(error.revision)) throw error;
+            // Opening names a workbook hash and exact worksheet. Rebase only this
+            // selection, once. Engineering edits must still reject stale versions.
+            data = await workspaceRequest(name, {...payload, revision: error.revision});
+        }
         if (name === 'import' && !data.comparison_id) {
             const response = await fetch('/api/workspace?'+new URLSearchParams(cid ? {comparison: cid} : {}));
             if (response.ok) state.revision = (await response.json()).revision;
@@ -95,19 +107,76 @@ async function action(name, payload = {}) {
         message(data.message || 'Saved.');
         return data;
     } catch (error) {
+        if (conflictForm && error.code === 'project_revision_conflict') {
+            try {
+                const before = cid;
+                await load();
+                if (cid !== before) throw Error('The original evaluation is no longer open.');
+                const confirm = conflictForm.elements.code_owner_confirmed;
+                if (confirm) {
+                    confirm.checked = false;
+                    const target = conflictForm.elements.scope;
+                    target.options[0].textContent = 'Entire current sheet · ' + workspace().rows.length + ' locations';
+                    target.options[1].textContent = 'Selected locations · ' + selected.size;
+                    target.options[1].disabled = !selected.size;
+                }
+                const notice = conflictForm.querySelector('[data-conflict]');
+                notice.hidden = false;
+                notice.textContent = 'Updated the grid from the current project. Nothing from this attempt was saved. Review the scope and your entries, then apply again.';
+                message(notice.textContent, true);
+                return;
+            } catch (refreshError) {
+                message('Nothing was saved. Could not refresh the grid: ' + refreshError.message, true);
+                return;
+            }
+        }
         message(error.message, true);
+        if (name === 'import') return {import_error: error.message};
     } finally {
         $('busy').hidden = true;
     }
 }
-function sheets() {
+function sheets(preferred = '') {
     const source = state.sources.find(item => item.source_id === $('source').value);
     const current = workspace()?.comparison.current_selection;
     const names = source?.sheets || [];
-    options('sheet', names.map(name => [name, name]),
-        current?.[0] === source?.source_id ? current?.[1] : names.length === 1 ? names[0] : '');
+    const pick = names.includes(preferred) ? preferred
+        : current?.[0] === source?.source_id ? current?.[1] : names.length === 1 ? names[0] : '';
+    options('sheet', names.map(name => [name, name]), pick);
+    if (!$('sheet').value) $('sheet').value = '';
+    $('openSheet').disabled = !$('sheet').value;
 }
-function render(){const w=workspace();renderWorkbooks();$('revision').textContent='Revision '+state.revision;options('source',state.sources.map(s=>[s.source_id,s.file_name]),w?.comparison.current_selection[0]||$('source').value);sheets();options('comparison',state.comparisons.map(c=>[c.id,c.asset+' · '+c.sheet]),cid);dimensions();if(!w){$('screen-import').hidden=false;$('screen-workspace').hidden=true;return;}$('screen-import').hidden=true;$('screen-workspace').hidden=false;$('reviewWorkbookPipes').hidden=Boolean(w.comparison.selected_ut_only);$('reviewSleeveTees').hidden=!w.rows.some(row=>row.geometry==='sleeve_tee');$('asset').textContent=w.comparison.asset;$('scope').textContent=w.comparison.current_selection[1];const campaigns=w.campaigns.map(c=>[c.campaign,(c.label||c.campaign)+' · '+c.count+' readings']);options('previousCampaign',campaigns,w.comparison.baseline[2]);options('currentCampaign',campaigns,w.comparison.current_selection[2]);$('campaignDateFields').innerHTML=w.campaigns.filter(c=>!c.campaign.startsWith('auto:')).map(c=>`<label>${esc(c.campaign)} exact date<input type="date" data-campaign-date="${esc(c.campaign)}"></label>`).join('');options('sectionFilter',[...new Set(w.rows.map(r=>r.segment))].map(v=>[v,v]),$('sectionFilter').value,'All sections');table();results();}
+function sheetStatus(text = '', error = false) {
+    const el = $('sheetStatus');
+    el.textContent = text;
+    el.hidden = !text;
+    el.classList.toggle('error', error);
+}
+function renderReadingCoverage(w) {
+    const rows = w.coverage || [];
+    const current = rows.filter(row => row.side === 'current').length;
+    const previous = rows.length - current;
+    const exceptions = rows.filter(row => !['confirmed','source_row'].includes(row.state));
+    $('readingCoverageSummary').textContent = `Reading coverage · ${current} current · ${previous} historical · ${exceptions.length} not confirmed`;
+    $('readingExceptions').innerHTML = exceptions.length ?
+        '<table><thead><tr><th>Side</th><th>Workbook / sheet / cell</th><th>Date</th><th>UT / unit</th><th>Match status</th><th>Reason</th></tr></thead><tbody>' +
+        exceptions.map(row => `<tr><td>${esc(row.side)}</td><td>${esc(state.sources.find(s=>s.source_id===row.source)?.file_name || 'Workbook')} · ${esc(row.sheet)}!${esc(row.cell)}</td><td>${esc(row.date)}</td><td>${esc(row.used)} ${esc(row.unit)}</td><td>${esc(row.state.replaceAll('_',' '))}</td><td>${esc(row.reason)}</td></tr>`).join('') +
+        '</tbody></table>' : '<p>No exceptions in the selected comparison.</p>';
+}
+$('confirmHistory').onclick = async () => {
+    if (!selected.size) return message('Select the current locations you checked.', true);
+    const reason = $('historyEvidence').value.trim();
+    if (!reason) return message('Record the physical continuity evidence.', true);
+    const data = await action('confirm_history', {ids: [...selected], reason});
+    if (data?.comparison_id) $('historyEvidence').value = '';
+};
+function renderCodeCoverage(w) {
+    const assigned = w.rows.filter(row => row.code_family && row.code_edition && row.code_owner_confirmed && row.code_evidence?.trim() && row.code_asset_type);
+    const bases = [...new Set(assigned.map(row => shortCode(row.code_family) + ' · ' + row.code_edition))];
+    $('sheetCodeCoverage').textContent = 'Code basis confirmed for ' + assigned.length + ' of ' + w.rows.length + ' locations'
+        + (bases.length === 1 ? ' · ' + bases[0] : bases.length > 1 ? ' · Mixed code bases' : '');
+}
+function render(){const w=workspace();renderWorkbooks();options('previousSource',state.sources.map(s=>[s.source_id,s.file_name]),$('previousSource').value,'Same as current workbook');$('revision').textContent='Revision '+state.revision;const active=w?.comparison.current_selection;options('source',state.sources.map(s=>[s.source_id,s.file_name]),active?.[0]||$('source').value);sheets(active?.[1] || $('sheet').value);options('comparison',state.comparisons.map(c=>[c.id,c.asset+' · '+c.sheet]),cid);dimensions();if(!w){$('screen-import').hidden=false;$('screen-workspace').hidden=true;return;}$('screen-import').hidden=true;$('screen-workspace').hidden=false;$('reviewWorkbookPipes').hidden=Boolean(w.comparison.selected_ut_only);$('reviewSleeveTees').hidden=!w.rows.some(row=>row.geometry==='sleeve_tee');$('asset').textContent=w.comparison.asset;const sourceName = id => state.sources.find(s=>s.source_id===id)?.file_name || 'Workbook';$('scope').textContent=w.comparison.cross_sheet ? [w.comparison.baseline,w.comparison.current_selection].map(([id,sheet,campaign])=>[sourceName(id),sheet,campaign].join(' · ')).join(' → ') : w.comparison.current_selection[1];$('inspectionSettings').hidden=Boolean(w.comparison.cross_sheet);const campaigns=w.campaigns.map(c=>[c.campaign,(c.label||c.campaign)+' · '+c.count+' readings']);options('previousCampaign',campaigns,w.comparison.baseline[2]);options('currentCampaign',campaigns,w.comparison.current_selection[2]);$('campaignDateFields').innerHTML=w.campaigns.filter(c=>!c.campaign.startsWith('auto:')).map(c=>`<label>${esc(c.campaign)} exact date<input type="date" data-campaign-date="${esc(c.campaign)}"></label>`).join('');options('sectionFilter',[...new Set(w.rows.map(r=>r.segment))].map(v=>[v,v]),$('sectionFilter').value,'All sections');renderReadingCoverage(w);renderCodeCoverage(w);table();results();}
 function visible(){const q=$('search').value.toLowerCase(),component=$('componentFilter').value;return (workspace()?.rows||[]).filter(r=>{const type=r.geometry||'unknown';const fits=!component||(component==='straight_pipe'?type==='straight_pipe':['elbow','tee','reducer','branch','fitting','sleeve_tee'].includes(type));return fits&&(!$('sectionFilter').value||r.segment===$('sectionFilter').value)&&[r.location,r.segment,r.material].join(' ').toLowerCase().includes(q);});}
 function edit(r,key,value){return `<input class="engineering-input" type="number" min="0" step="any" data-engineering="${key}" data-row="${esc(r.current_id)}" value="${esc(value??'')}" aria-label="${key} for ${esc(r.location)}">`;}
 function rowSelect(r,key,value,items){return `<select data-engineering="${key}" data-row="${esc(r.current_id)}" aria-label="${key} for ${esc(r.location)}">${[...new Set([value||'',...items])].map(v=>`<option value="${esc(v)}" ${String(v)===String(value??'')?'selected':''}>${esc(v||'Choose…')}</option>`).join('')}</select>`;}
@@ -130,7 +199,17 @@ function liveAssessment(panel, row, draft) {
                 const value = (amount, unit) => amount == null ? 'Unavailable' : num(amount) + ' ' + unit;
                 const fitting = result.fitting;
                 const progress = result.fitting_progress;
-                const metrics = progress && !fitting ? [
+                const screen = progress?.straight_pipe_screen;
+                const metrics = progress?.screening_missing ? [
+                    ['Observed corrosion', value(progress.observed_rate_mm_year, 'mm/year')],
+                    ['Screening required wall', value(screen?.required_wall_mm, 'mm')],
+                    ['Straight-pipe screen at current wall', value(screen?.pressure_psi, 'psi')],
+                    ['Screening quality factor E', screen?.quality_factor_basis
+                        ? screen.quality_factor + ' · ' + screen.quality_factor_basis : 'Unavailable'],
+                    ['Screening remaining life', value(screen?.remaining_life_years, 'years')],
+                    ['Draft screening interval', value(screen?.interval_years, 'years')],
+                    ['Draft screening date', screen?.due_date || 'Unavailable'],
+                ] : progress && !fitting ? [
                     ['Observed wall loss', value(progress.wall_loss_mm, 'mm')],
                     ['Observed corrosion', value(progress.observed_rate_mm_year, 'mm/year')],
                     ['Projected physical wall', value(progress.projected_wall_mm, 'mm')],
@@ -140,6 +219,9 @@ function liveAssessment(panel, row, draft) {
                 ] : [
                     ['Observed corrosion', value(result.observed, 'mm/year')],
                     ['Adopted corrosion', value(result.adopted, 'mm/year')],
+                    ['Required wall', value(result.required_mm, 'mm')],
+                    ['Current-wall pressure', value(result.current_pressure_psi, 'psi')],
+                    ['Remaining life', value(result.life_years, 'years')],
                     ['Projected physical wall', value(result.wall, 'mm')],
                     ['Wall credited', value(fitting?.credited_wall_mm ?? result.credited, 'mm')],
                     [fitting ? 'Documented pressure checked' : 'Next-inspection component pressure',
@@ -154,7 +236,7 @@ function liveAssessment(panel, row, draft) {
                 if (fitting) metrics.push(['Projected wall check', fitting.projected_meets_minimum
                     ? 'Above documented minimum' : 'At or below documented minimum']);
                 const issues = progress && !fitting
-                    ? [...progress.missing, ...progress.pressure_missing] : result.issues;
+                    ? (progress.screening_missing ?? [...progress.missing, ...progress.pressure_missing]) : result.issues;
                 panel.innerHTML = '<p class="assessment-caption">Live draft assessment</p><dl>' + metrics.map(([label, reading]) =>
                     '<div><dt>' + esc(label) + '</dt><dd>' + esc(reading) + '</dd></div>').join('') + '</dl>' +
                     (issues.length ? '<small>' + esc(issues.join(' · ').replaceAll('_', ' ')) + '</small>' : '');
@@ -169,10 +251,9 @@ function attachCodePreview(form, row, initial = true) {
     const panel = document.createElement('aside');
     panel.className = 'live-assessment';
     panel.setAttribute('aria-live', 'polite');
-    form.before(panel);
+    (form.querySelector('[data-advanced-inputs]') || form.firstElementChild).before(panel);
     const update = liveAssessment(panel, row, () => ({
-        values: {...Object.fromEntries(new FormData(form)),
-            code_edition: showEditionDefault(form), code_owner_confirmed: form.elements.code_owner_confirmed.checked ? 'yes' : 'no', reviewed: form.elements.reviewed.checked ? 'yes' : 'no'},
+        values: {...codeBasisValues(form), code_owner_confirmed: form.elements.code_owner_confirmed.checked ? 'yes' : 'no'},
     }));
     form.addEventListener('input', update);
     form.addEventListener('change', update);
@@ -182,7 +263,71 @@ function attachCodePreview(form, row, initial = true) {
     form.addEventListener('change', () => { panel.hidden = false; });
 }
 
-function codeEditor(id, host = $('details')){const r=workspace().rows.find(x=>x.current_id===id);if(!r)return;if(host===$('details')){$('drawer').hidden=false;closeRowEditor();}const workbookInput = key => r.fitting_workbook_review?.inputs[key]?.value;const codes=['ASME B31.3','ASME B31.4','ASME B31.8','ASME VIII-1','API 650'],assets=['process_piping','liquid_transmission','gas_transmission','production_flowline','pressure_vessel','storage_tank'];host.innerHTML=`<h2>Code basis · ${esc(r.location)}</h2><p>Set the construction basis for this component. Code routing only selects an existing draft method; it does not establish MAWP or engineering approval. Flowlines require an explicit service boundary.</p><form id="codeBasisForm" data-row="${esc(id)}"><label>Asset / service boundary<select name="code_asset_type" required><option value="">Choose…</option>${assets.map(v=>`<option value="${v}" ${r.code_asset_type===v?'selected':''}>${v.replaceAll('_',' ')}</option>`).join('')}</select></label><label>Construction code<select name="code_family" required><option value="">Choose…</option>${codes.map(v=>`<option ${r.code_family===v?'selected':''}>${v}</option>`).join('')}</select></label><label>Edition year (optional)<input name="code_edition" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" value="${esc(r.code_edition||'')}" ></label><label class="wide">Code basis evidence<input name="code_evidence" value="${esc(r.code_evidence||'')}" placeholder="Document, line list, drawing or approved basis reference" required></label><label class="check"><input type="checkbox" name="code_owner_confirmed" value="yes" ${r.code_owner_confirmed?'checked':''} required>I confirmed this code’s applicability and boundary for this component.</label><label>Calculation geometry<select name="geometry" required><option value="">Choose…</option>${['straight_pipe','elbow','tee','reducer','branch','nozzle','shell','cylindrical_shell','ellipsoidal_head_2to1','head_unspecified','unknown'].map(v=>`<option value="${v}" ${(r.geometry === 'unknown' ? r.fitting_workbook_review?.geometry : r.geometry)===v?'selected':''}>${v.replaceAll('_',' ')}</option>`).join('')}</select></label><fieldset id="methodFields"><legend>Inputs for this calculation</legend>
+const codeDefaultAsset = {
+    'ASME B31.3':'process_piping', 'ASME B31.4':'liquid_transmission',
+    'ASME B31.8':'gas_transmission', 'ASME VIII-1':'pressure_vessel', 'API 650':'storage_tank',
+};
+const shortCode = code => code.replace(/^ASME /, '');
+function selectCodeDefaults(form, codeChanged) {
+    const code = form.elements.code_family;
+    const asset = form.elements.code_asset_type;
+    const note = form.querySelector('[data-code-defaults]');
+    const owner = form.elements.code_owner_confirmed;
+    if (codeChanged) {
+        asset.value = codeDefaultAsset[code.value] || '';
+        form.elements.code_edition.value = '';
+        form.elements.code_evidence.value = '';
+        owner.checked = false;
+    } else if (code.value && !asset.value) {
+        asset.value = codeDefaultAsset[code.value] || '';
+    }
+    const year = showEditionDefault(form);
+    if (note) note.textContent = code.value ? [
+        year && 'Edition ' + year,
+        asset.value && asset.value.replaceAll('_', ' '),
+    ].filter(Boolean).join(' · ') : '';
+}
+function organizeLocationInputs(form, row) {
+    const field = name => form.elements.namedItem(name);
+    const label = name => field(name).closest('label');
+    const quick = form.querySelector('[data-quick-inputs]');
+    const advanced = form.querySelector('[data-advanced-inputs]');
+    const codeContext = form.querySelector('[data-code-context]');
+    for (const name of ['material','P_psi','structural_minimum_mm']) quick.append(label(name));
+    // Moving labels keeps the same form controls, values, and submission path.
+    for (const name of ['code_evidence','code_owner_confirmed']) codeContext.append(label(name));
+    for (const name of ['code_asset_type','code_edition','geometry']) advanced.prepend(label(name));
+    const reference = form.querySelector('#referencePreview');
+    quick.after(reference);
+    const code = field('code_family');
+    code.addEventListener('change', () => {
+        selectCodeDefaults(form, true);
+        codeContext.open = true;
+    });
+    field('code_asset_type').addEventListener('change', () => {
+        selectCodeDefaults(form, false);
+        field('code_owner_confirmed').checked = false;
+        codeContext.open = true;
+    });
+    field('code_edition').addEventListener('change', () => {
+        selectCodeDefaults(form, false);
+        field('code_owner_confirmed').checked = false;
+        codeContext.open = true;
+    });
+    form.addEventListener('invalid', event => {
+        const parent = event.target.closest('details');
+        if (parent) parent.open = true;
+    }, true);
+    selectCodeDefaults(form, false);
+    codeContext.querySelector('summary').textContent = row.code_owner_confirmed
+        ? 'Code basis confirmed · change only if needed' : 'Confirm code basis for this location';
+    codeContext.open = !row.code_owner_confirmed;
+}
+function codeEditor(id, host = $('details')){const r=workspace().rows.find(x=>x.current_id===id);if(!r)return;if(host===$('details')){$('drawer').hidden=false;closeRowEditor();}const workbookInput = key => r.fitting_workbook_review?.inputs[key]?.value;const codes=['ASME B31.3','ASME B31.4','ASME B31.8','ASME VIII-1','API 650'],assets=['process_piping','liquid_transmission','gas_transmission','production_flowline','pressure_vessel','storage_tank'];host.innerHTML=`<h2>Calculate · ${esc(r.location)}</h2><p>Enter the essentials. Review the values filled from the workbook or code library before using the draft.</p><form id="codeBasisForm" data-row="${esc(id)}"><label>Asset / service boundary<select name="code_asset_type" required><option value="">Choose…</option>${assets.map(v=>`<option value="${v}" ${r.code_asset_type===v?'selected':''}>${v.replaceAll('_',' ')}</option>`).join('')}</select></label><label>Code<select name="code_family" required><option value="">Choose…</option>${codes.map(v=>`<option value="${v}" ${r.code_family===v?'selected':''}>${shortCode(v)}</option>`).join('')}</select></label><label>Edition year (optional)<input name="code_edition" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" value="${esc(r.code_edition||'')}" ></label><label class="wide">Code basis evidence<input name="code_evidence" value="${esc(r.code_evidence||'')}" placeholder="Document, line list, drawing or approved basis reference" required></label><label class="check"><input type="checkbox" name="code_owner_confirmed" value="yes" ${r.code_owner_confirmed?'checked':''} required>I checked that this code applies here.</label><label>Calculation geometry<select name="geometry" required><option value="">Choose…</option>${['straight_pipe','elbow','tee','reducer','branch','fitting','nozzle','shell','cylindrical_shell','ellipsoidal_head_2to1','standard_torispherical_head','head_unspecified','unknown'].map(v=>`<option value="${v}" ${(r.geometry === 'unknown' ? r.fitting_workbook_review?.geometry : r.geometry)===v?'selected':''}>${v.replaceAll('_',' ')}</option>`).join('')}</select></label><p class="code-defaults" data-code-defaults></p>
+<details class="input-details" data-code-context><summary>Code confirmation</summary></details>
+<div class="quick-calculation-inputs" data-quick-inputs></div>
+<details class="input-details" data-advanced-inputs><summary>Defaults and overrides</summary>
+<fieldset id="methodFields"><legend>Calculation settings</legend>
 <label>Material section thickness (mm)<input name="material_thickness_mm" type="number" step="any" value="${esc(r.input_trace?.overrides?.material_thickness_mm??'')}"></label>
 <label>Material certificate and heat-treatment record<input name="material_condition_reference" value="${esc(r.input_trace?.overrides?.material_condition_reference??'')}"></label>
 <label>Process piping method<select name="pipe_method">
@@ -191,23 +336,27 @@ function codeEditor(id, host = $('details')){const r=workspace().rows.find(x=>x.
 </select></label><p id="methodHint" aria-live="polite"></p>
 <div class="fields">
 
-<label>Reference temperature<select id="referenceTemperature"></select></label>
+<label>Use a tabulated temperature<select id="referenceTemperature"></select></label>
+<label>RP 574 pressure class<select name="structural_class">${$('batchStructuralClass').innerHTML}</select></label>
+<label>RP 574 example temperature<select name="structural_temperature">${$('batchStructuralTemperature').innerHTML}</select></label>
+
 </div><label>Basic B31.8 pipeline class (only where the basic factor applies)
 <select name="gas_basic_class"><option value="manual">Use manual factor</option>
 ${['1 Division 1','1 Division 2','2','3','4'].map(value=>`<option value="${value}" ${r.input_trace?.overrides?.gas_basic_class===value?'selected':''}>Class ${value}</option>`).join('')}</select></label>
 <output id="referencePreview" aria-live="polite"></output>
-<label>Material specification and grade<select name="material" id="referenceMaterial"><option value="${esc(r.material || workbookInput('material'))}">${esc(r.material || workbookInput('material') || 'Choose a grade')}</option></select></label>
+<label>Material specification and grade<input name="material" id="referenceMaterial" list="referenceMaterialOptions" value="${esc(r.material || workbookInput('material') || '')}" placeholder="Choose or enter the documented grade"><datalist id="referenceMaterialOptions"></datalist></label>
 <label>Product form<select name="product_form"><option value="">Choose…</option>${['plate','pipe','forging'].map(form=>`<option value="${form}" ${r.profile?.product_form===form?'selected':''}>${form}</option>`).join('')}${['LFW','HFW','SMLS','SAWL','SAWH','COWL','COWH','CW'].map(form=>`<option value="${form}" ${r.profile?.product_form===form?'selected':''}>${form}</option>`).join('')}</select></label>
-${Object.entries({D_outside_in:'Outside diameter (in)',nominal_thickness_mm:'Nominal wall (mm)',adopted_rate_mm_year:'Adopted corrosion rate (mm/year)',temperature_F:'Design metal temperature (°F)',D_inside_in:'Inside diameter (in)',P_psi:'Design pressure (psi)',E_joint:'Joint efficiency',structural_minimum_mm:'Structural minimum (mm)',E_quality:'Pipe quality factor',W_reduction:'Weld strength reduction factor',Y_coefficient:'Y coefficient',F_class:'Gas pipeline class factor',F_design:'Liquid pipeline design factor',E_weld:'Pipeline weld factor',T_temp:'Gas pipeline temperature factor',SMYS_psi:'Pipeline SMYS (psi)',selected_interval_years:'Selected next interval (years)',interval_fraction:'Inspection interval fraction of remaining life',interval_cap_years:'Inspection interval cap (years)'}).map(([key,label])=>`<label>${label}<input type="number" step="any" name="${key}" value="${esc(r.input_trace?.overrides?.[key]??r.profile?.fields?.[key]?.value ?? workbookInput(key === 'P_psi' ? 'fitting_pressure_psi' : key) ?? '')}"></label>`).join('')}
+${Object.entries({D_outside_in:'Outside diameter (in)',nominal_thickness_mm:'Nominal wall (mm)',adopted_rate_mm_year:'Adopted corrosion rate (mm/year)',temperature_F:'Design metal temperature (°F)',D_inside_in:'Inside diameter (in)',L_inside_crown_mm:'Inside crown radius (mm)',P_psi:'Design pressure (psi)',E_joint:'Joint efficiency',structural_minimum_mm:'Structural minimum (mm)',E_quality:'Pipe quality factor',W_reduction:'Weld strength reduction factor',Y_coefficient:'Y coefficient',F_class:'Gas pipeline class factor',F_design:'Liquid pipeline design factor',E_weld:'Pipeline weld factor',T_temp:'Gas pipeline temperature factor',SMYS_psi:'Pipeline SMYS (psi)',selected_interval_years:'Selected next interval (years)',interval_fraction:'Inspection interval fraction of remaining life',interval_cap_years:'Inspection interval cap (years)'}).map(([key,label])=>`<label>${label}<input type="number" step="any" name="${key}" value="${esc(r.input_trace?.overrides?.[key]??((r.profile?.fields?.[key]?.kind === 'assumption' || (key === 'structural_minimum_mm' && r.profile?.fields?.[key]?.kind === 'reference_derived')) ? '' : r.profile?.fields?.[key]?.value) ?? workbookInput(key === 'P_psi' ? 'fitting_pressure_psi' : key) ?? '')}"></label>`).join('')}
 <label>Manual allowable stress (psi), if needed<input type="number" step="any" name="S_allow_psi" value="${esc(r.input_trace?.overrides?.S_allow_psi ?? workbookInput('S_allow_psi') ?? '')}"></label>
 <label>Manual material property reference<input name="material_reference" value="${esc(r.input_trace?.overrides?.material_reference??'')}"></label>
-<label>Review basis or corrosion-rate reference<input name="review_note" value="${esc(r.input_trace?.overrides?.review_note??'')}"></label>
+<label>Review basis or corrosion-rate reference<input name="review_note" value="${esc(r.input_trace?.overrides?.review_note??'')}"></label><label>Reference for a higher adopted rate<input name="adopted_rate_reference" value="${esc(r.input_trace?.overrides?.adopted_rate_reference??'')}"></label><label>Assumed rate reference if history is unconfirmed<input name="assumed_rate_reference" value="${esc(r.input_trace?.overrides?.assumed_rate_reference??'')}"></label><label>Annex D applicability reference<input name="structural_applicability_reference" value="${esc(r.input_trace?.overrides?.structural_applicability_reference??'')}"></label>
 <label>Required wall at this fitting location (mm)<input name="required_thickness_mm" type="number" min="0" step="any" value="${esc(r.input_trace?.overrides?.required_thickness_mm)}"></label>
 <label>Approved required-wall reference<input name="fitting_life_reference" value="${esc(r.input_trace?.overrides?.fitting_life_reference)}"></label>
 <label>API 570 thickness inspection class (routine UT without RBI or special limits)
-    <select name="api570_ut_class"><option value="">Use workbook or reviewed interval policy</option>
+    <select name="api570_ut_class"><option value="">${'Use workbook or reviewed interval policy'}</option>
         <option value="conservative" ${r.input_trace?.overrides?.api570_ut_class === 'conservative' ? 'selected' : ''}>Conservative routine UT planning (5-year cap)</option>
-        ${['1','2','3'].map(value => `<option value="${value}" ${r.input_trace?.overrides?.api570_ut_class === value ? 'selected' : ''}>Class ${value}</option>`).join('')}
+        ${['1','2','3','4'].map(value => `<option value="${value}" ${r.input_trace?.overrides?.api570_ut_class === value ? 'selected' : ''}>Class ${value}</option>`).join('')}
+        <option value="unassigned" ${r.input_trace?.overrides?.api570_ut_class === 'unassigned' ? 'selected' : ''}>Clear service class</option>
     </select>
 </label>
 <label class="check"><input name="allow_increase" type="checkbox" value="yes" ${r.input_trace?.overrides?.allow_increase === 'yes' ? 'checked' : ''}>
@@ -224,17 +373,50 @@ ${Object.entries({bend_radius_in:'Centerline bend radius (in)', allowance_mm:'Re
 <label>Approved qualification and UT coverage reference<input name="qualification_reference" value="${esc(r.input_trace?.overrides?.qualification_reference)}"></label>
 <label>Qualification temperature (°F)<input name="qualification_temperature_F" type="number" step="any" value="${esc(r.input_trace?.overrides?.qualification_temperature_F)}"></label>
 <label>Approved minimum wall (mm), pressure (psi) pairs<textarea name="qualification_points" rows="3">${esc(r.input_trace?.overrides?.qualification_points)}</textarea></label>
-</fieldset><label class="check"><input type="checkbox" name="reviewed" value="yes" ${r.reviewed?'checked':''}>I checked the component assignment and calculation inputs against the source records.</label><button class="primary">Save code basis</button></form><p class="muted">${esc(codeBasisStatus(r))} · results remain DRAFT / NOT VALIDATED.</p>`;const form = host.querySelector('#codeBasisForm');
+</fieldset></details><label class="check"><input type="checkbox" name="reviewed" value="yes" ${r.reviewed?'checked':''}>I checked the component assignment and calculation inputs against the source records.</label><button class="primary">Save &amp; calculate</button></form><p class="muted">${esc(codeBasisStatus(r))} · results remain DRAFT / NOT VALIDATED.</p>`;const form = host.querySelector('#codeBasisForm');
+for (const key of ['structural_class', 'structural_temperature']) {
+    form.elements[key].options[0].textContent = 'Choose…';
+    form.elements[key].value = r.input_trace?.overrides?.[key] ?? '';
+}
+const minimum = r.profile?.fields?.structural_minimum_mm;
+for (const key of ['material','P_psi','structural_minimum_mm']) form.elements[key].dataset.quickInput = '';
+organizeLocationInputs(form, r);
+if (r.ut_material?.value && workspace().comparison.selected_ut_only) {
+    const material = form.elements.material;
+    material.dataset.inherited = r.ut_material.value;
+    const note = document.createElement('small');
+    note.textContent = 'From this UT sheet · ' + r.ut_material.cell;
+    material.after(note);
+}
+if (minimum?.kind === 'reference_derived') {
+    form.elements.structural_minimum_mm.placeholder = minimum.value + ' mm · RP 574';
+}
 bindReferenceSelectors(form, r);attachCodePreview(form, r, host === $('details'));form.onsubmit=saveCodeBasis;}
 async function saveCodeBasis(event) {
     event.preventDefault();
     const form = event.currentTarget;
-    const values = Object.fromEntries([...new FormData(form)].filter(([, value]) => value !== ''));
-    values.reviewed = values.reviewed || 'no';
-    values.code_edition = showEditionDefault(form);
+    const values = codeBasisValues(form);
+    const propertyReference = form.elements.material_reference;
+    if ((values.S_allow_psi || values.SMYS_psi) && !propertyReference.value.trim()) {
+        propertyReference.setCustomValidity('Enter the source for the manual material property.');
+        propertyReference.reportValidity();
+        return;
+    }
     const inDrawer = $('details').contains(form);
     const saved = await action('apply', {ids:[form.dataset.row], values});
     if (saved && inDrawer) codeEditor(form.dataset.row);
+}
+function codeBasisValues(form) {
+    const values = Object.fromEntries([...new FormData(form)].filter(([, value]) => value !== ''));
+    const inheritedMaterial = form.elements.material.dataset.inherited;
+    if (inheritedMaterial && values.material === inheritedMaterial) delete values.material;
+    const temperature = form.elements.temperature_F;
+    if (!temperature.disabled && !temperature.value && temperature.dataset.edited === 'yes') {
+        values.temperature_F = 'ambient';
+    }
+    values.reviewed = values.reviewed || 'no';
+    values.code_edition = showEditionDefault(form);
+    return values;
 }
 function showEditionDefault(form) {
     const code = form.elements.code_family.value;
@@ -279,7 +461,9 @@ function reviewPipeLocation(row) {
         const save = panel.querySelector('[data-save-earlier]');
         earlierSelect.onchange = () => { save.disabled = !earlierSelect.value; };
         save.onclick = async () => {
-            const saved = await action('identity', {id:row.current_id, previous_id:earlierSelect.value});
+            const reason = askForContinuity();
+            if (!reason) return;
+            const saved = await action('identity', {id:row.current_id, previous_id:earlierSelect.value, reason});
             if (saved) {
                 const updated = workspace().rows.find(item => item.current_id === row.current_id);
                 if (updated?.workbook_review) reviewPipeLocation(updated);
@@ -311,22 +495,36 @@ const pipeEvidenceLabels = {
     adopted_rate_mm_year:'Adopted corrosion rate (mm/year)', nominal_thickness_mm:'Nominal wall (mm)',
 };
 
-function batchCodeEditor() {
+function batchCodeEditor(scopeOverride) {
     const w = workspace();
     if (!w) return;
     const rows = w.rows.filter(row => row.current_id);
     const common = key => rows.length && rows.every(row => row[key] === rows[0][key]) ? rows[0][key] || '' : '';
     $('drawer').hidden = false;
     $('details').innerHTML = `<h2>Set code basis</h2>
-        <p>Switch the calculation basis and recalculate ${esc(w.comparison.current_selection[1])}.</p>
+        <p>Confirm once for the entire sheet if all locations share this code. Select locations only for exceptions.</p>
         <form id="batchCodeBasisForm"><div id="priorCodeBases" aria-live="polite"></div>
             <label>Apply to<select name="scope">
                 <option value="sheet">Entire current sheet · ${rows.length} locations</option>
                 <option value="selected" ${selected.size ? '' : 'disabled'}>Selected locations · ${selected.size}</option>
             </select></label>
+            <label>Code<select name="code_family" required><option value="">Choose…</option></select></label>
+            <p class="code-defaults" data-code-defaults></p>
+            <fieldset id="batchInspectionClass" hidden disabled><legend>In-service inspection</legend>
+                <label>API 570 service class<select name="api570_ut_class">
+                    <option value="">Keep existing / not assigned</option>
+                    <option value="1">Class 1 · 5-year UT cap</option>
+                    <option value="2">Class 2 · 10-year UT cap</option>
+                    <option value="3">Class 3 · 10-year UT cap</option>
+                    <option value="4">Class 4 · use owner-operator plan</option>
+                    <option value="unassigned">Clear service class</option>
+                </select></label>
+                <small>Choose the documented service class for routine UT without RBI. Class-based dates are draft; fittings remain straight-pipe screens.</small>
+            </fieldset>
+            <details class="input-details"><summary>Edition and service boundary</summary>
             <label>Asset / service boundary<select name="code_asset_type" required><option value="">Choose…</option></select></label>
-            <label>Construction code<select name="code_family" required><option value="">Choose…</option></select></label>
             <label>Edition year (optional)<input name="code_edition" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" value="${esc(common('code_edition'))}"></label>
+            </details>
             <label>Code basis evidence<input name="code_evidence" placeholder="Document, line list, drawing or approved basis reference" value="${esc(common('code_evidence'))}" required></label>
             <label class="check"><input type="checkbox" name="code_owner_confirmed" value="yes" required>
                 I confirm this code and service boundary apply to all locations in this scope.
@@ -341,6 +539,7 @@ function batchCodeEditor() {
                 <label>Design metal temperature (°F)<input name="temperature_F" type="number" min="0" step="any"></label>
                 <label>Longitudinal weld factor<input name="E_weld" type="number" min="0" max="1" step="any"></label>
             </fieldset>
+            <p data-conflict class="sheet-status error" role="status" hidden></p>
             <button class="primary">Apply code basis</button>
         </form>`;
     const form = $('batchCodeBasisForm');
@@ -350,14 +549,31 @@ function batchCodeEditor() {
     asset.id = 'batchCodeAsset';
     code.id = 'batchCodeFamily';
     options(asset.id, Object.keys(choices).map(value => [value, value.replaceAll('_', ' ')]), common('code_asset_type'));
-    function updateCodes(value) {
-        const allowed = choices[asset.value] || [...new Set(Object.values(choices).flat())];
-        options(code.id, allowed.map(label => [label, label]), allowed.length === 1 ? allowed[0] : value);
-        showEditionDefault(form);
-        const gas = form.querySelector('#batchGasInputs');
+    const codes = [...new Set(Object.values(choices).flat())];
+    options(code.id, codes.map(value => [value, shortCode(value)]), common('code_family'));
+    const advanced = form.querySelector('.input-details');
+    const gas = form.querySelector('#batchGasInputs');
+    const inspectionClass = form.querySelector('#batchInspectionClass');
+    const classControl = form.elements.api570_ut_class;
+    advanced.append(gas);
+    function toggleCodeFields() {
         gas.hidden = gas.disabled = code.value !== 'ASME B31.8';
+        inspectionClass.hidden = inspectionClass.disabled = code.value !== 'ASME B31.3' ||
+            !['process_piping','production_flowline'].includes(asset.value);
     }
-    updateCodes(common('code_family'));
+    function renderScopeClass() {
+        const scopeRows = rows.filter(row => form.elements.scope.value === 'sheet' || selected.has(row.current_id))
+            .filter(row => ['straight_pipe','elbow','tee','reducer','branch','fitting'].includes(row.geometry));
+        const saved = new Set(scopeRows.map(row => row.input_trace?.overrides?.api570_ut_class || ''));
+        const only = [...saved][0];
+        classControl.value = saved.size === 1 && ['1','2','3','4','unassigned'].includes(only) ? only : '';
+    }
+    if (scopeOverride === 'selected' && selected.size) form.elements.scope.value = scopeOverride;
+    form.elements.scope.onchange = renderScopeClass;
+    classControl.onchange = () => { form.elements.code_owner_confirmed.checked = false; };
+    selectCodeDefaults(form, false);
+    toggleCodeFields();
+    renderScopeClass();
     fetch('/api/workspace/prior_code_bases', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({comparison_id: cid}),
@@ -370,8 +586,10 @@ function batchCodeEditor() {
             button.textContent = 'Prefill prior basis · ' + basis.code_family + ' ' + basis.code_edition;
             button.onclick = () => {
                 asset.value = basis.code_asset_type;
-                updateCodes(basis.code_family);
+                code.value = basis.code_family;
                 form.elements.code_edition.value = basis.code_edition;
+                selectCodeDefaults(form, false);
+                toggleCodeFields();
                 form.elements.code_evidence.value = basis.code_evidence;
                 form.elements.code_owner_confirmed.checked = false;
             };
@@ -381,24 +599,22 @@ function batchCodeEditor() {
         if (form.isConnected) form.querySelector('#priorCodeBases').textContent = error.message;
     });
 
-    function codeChanged() {
-        const gas = form.querySelector('#batchGasInputs');
-        gas.hidden = gas.disabled = code.value !== 'ASME B31.8';
-        form.elements.code_edition.value = '';
-        form.elements.code_evidence.value = code.value === common('code_family') ? common('code_evidence') : '';
-        showEditionDefault(form);
-    }
-    asset.onchange = () => {
-        const previous = code.value;
-        updateCodes(previous);
-        if (code.value !== previous) codeChanged();
+    asset.onchange = () => { selectCodeDefaults(form, false); toggleCodeFields(); form.elements.code_owner_confirmed.checked = false; };
+    code.onchange = () => { selectCodeDefaults(form, true); toggleCodeFields(); };
+    form.elements.code_edition.onchange = () => {
+        form.elements.code_owner_confirmed.checked = false;
+        selectCodeDefaults(form, false);
     };
-    code.onchange = codeChanged;
+    form.addEventListener('invalid', event => {
+        if (advanced.contains(event.target)) advanced.open = true;
+    }, true);
     form.addEventListener('submit', async event => {
         event.preventDefault();
         const {scope, ...values} = Object.fromEntries(new FormData(form));
-        if (await action('apply_code_basis', {scope, ids:[...selected], values})) {
-            if (scope === 'sheet' && rows.some(row => !row.code_family)) sheetMaterialEditor();
+        if (await action('apply_code_basis', {scope, ids:[...selected], values}, {conflictForm:form})) {
+            const needsGrade = workspace().rows.some(row => !row.material &&
+                ['straight_pipe','elbow','tee','reducer','branch','fitting'].includes(row.geometry));
+            if (scope === 'sheet' && rows.some(row => !row.code_family) && needsGrade) sheetMaterialEditor();
             else $('drawer').hidden = true;
         }
     });
@@ -432,7 +648,7 @@ function sheetMaterialEditor() {
     const field = (name, label, group) => {
         if (!group.length) return '';
         const grades = materialGrades(group);
-        return `<label>${label} · ${group.length} locations
+        return `<label>${label} · ${group.filter(row=>!row.material).length} missing of ${group.length}
             <select name="${name}"><option value="">Keep existing</option>
                 ${grades
                     .map(grade => `<option value="${esc(grade)}">${esc(grade)}</option>`).join('')}
@@ -445,11 +661,12 @@ function sheetMaterialEditor() {
     }
     $('drawer').hidden = false;
     $('details').innerHTML = `<h2>Prefill materials</h2>
-        <p>Choose a shared grade for each component group you want to fill.</p>
+        <p>Fill only blank grades by default. Grades written on the current UT sheet are kept unless you choose to replace them.</p>
         <form id="sheetMaterialsForm">
             ${field('pipe', 'Straight pipes', pipe)}
             ${field('fittings', 'Fittings', fittings)}
             <label class="check"><input type="checkbox" name="replace_existing"> Replace existing grades in these groups</label>
+            <p data-conflict class="sheet-status error" role="status" hidden></p>
             <button class="primary">Apply material grades</button>
             <button type="button" id="skipSheetMaterials">Continue to locations</button>
         </form>`;
@@ -457,7 +674,7 @@ function sheetMaterialEditor() {
     $('sheetMaterialsForm').onsubmit = async event => {
         event.preventDefault();
         const {replace_existing, ...materials} = Object.fromEntries(new FormData(event.target));
-        if (await action('prefill_sheet_materials', {materials, replace_existing:replace_existing === 'on'})) {
+        if (await action('prefill_sheet_materials', {materials, replace_existing:replace_existing === 'on'}, {conflictForm:event.currentTarget})) {
             $('drawer').hidden = true;
         }
     };
@@ -568,6 +785,7 @@ function fittingWorkbookEvidence(row) {
     const calculations = [
         ['Straight-pipe pressure wall for screening (mm)', progress.straight_pipe_screen?.pressure_wall_mm],
         ['Straight-pipe required wall for screening (mm)', progress.straight_pipe_screen?.required_wall_mm],
+        ['Draft screening date', progress.straight_pipe_screen?.due_date],
         ['Quality factor E used for screening', progress.straight_pipe_screen?.quality_factor],
         ['Observed wall loss (mm)', progress.wall_loss_mm],
         ['Observed corrosion rate (mm/year)', progress.observed_rate_mm_year],
@@ -719,6 +937,8 @@ function bindReferenceSelectors(form, row) {
     const preview = form.querySelector('#referencePreview');
     const field = key => form.elements.namedItem(key);
     const get = key => field(key)?.value || '';
+    const propertyReference = field('material_reference');
+    form.addEventListener('input', () => propertyReference.setCustomValidity(''));
     const stress = row.profile?.fields?.S_allow_psi;
     const workbookStress = stress?.source_record || (stress?.kind === 'literal' ? stress : null);
     const useStress = document.createElement('button');
@@ -731,6 +951,8 @@ function bindReferenceSelectors(form, row) {
         refresh();
     };
     let generation = 0;
+    const screeningMode = () => workspace()?.comparison.straight_pipe_fitting_screen &&
+        ['elbow','tee','reducer','branch','fitting'].includes(get('geometry'));
 
     function availableRows(edition) {
         const geometry = get('geometry');
@@ -747,49 +969,57 @@ function bindReferenceSelectors(form, row) {
         const code = get('code_family');
         const geometry = get('geometry');
         const straight = geometry === 'straight_pipe';
-        const vessel = code === 'ASME VIII-1' && ['shell','cylindrical_shell','ellipsoidal_head_2to1'].includes(geometry);
+        const vessel = code === 'ASME VIII-1' && ['shell','cylindrical_shell','ellipsoidal_head_2to1','standard_torispherical_head'].includes(geometry);
         const vesselNozzle = code === 'ASME VIII-1' && geometry === 'nozzle';
         const vesselMaterial = vessel || vesselNozzle;
         const gas = straight && code === 'ASME B31.8';
         const liquid = straight && code === 'ASME B31.4';
         const process = straight && code === 'ASME B31.3';
-        const processFitting = code === 'ASME B31.3' && ['elbow','tee','reducer','branch'].includes(geometry);
+        const processFitting = code === 'ASME B31.3' && ['elbow','tee','reducer','branch','fitting'].includes(geometry);
+        const screening = processFitting && workspace()?.comparison.straight_pipe_fitting_screen;
+        const pipeInputs = process || screening;
         const simplified = process && get('pipe_method') !== 'code';
-        const supported = vessel || gas || liquid || process;
+        const supported = vessel || gas || liquid || pipeInputs;
         const fields = new Set();
         const include = (condition, keys) => {
             if (condition) for (const key of keys.split(' ')) fields.add(key);
         };
-        include(supported, 'material P_psi structural_minimum_mm adopted_rate_mm_year');
+        include(supported, 'material P_psi structural_minimum_mm structural_applicability_reference adopted_rate_mm_year assumed_rate_reference');
+        include(pipeInputs && !simplified && row.history_confirmed, 'adopted_rate_reference');
         include(supported && row.previous_id && Number(row.current_thickness_mm) > Number(row.previous_thickness_mm), 'allow_increase review_note');
-        include(processFitting, 'material temperature_F P_psi structural_minimum_mm nominal_thickness_mm adopted_rate_mm_year selected_interval_years review_note');
-        include(processFitting, 'required_thickness_mm fitting_life_reference');
-        include(processFitting && ['tee','reducer'].includes(geometry), 'qualification_tag qualification_reference qualification_temperature_F qualification_points');
-        include(processFitting && geometry === 'elbow', 'bend_radius_in bend_position allowance_mm bend_design_reference E_quality W_reduction Y_coefficient');
+        include(processFitting, 'material temperature_F P_psi structural_minimum_mm nominal_thickness_mm adopted_rate_mm_year review_note');
+        include(processFitting && !screening, 'selected_interval_years');
+        include(processFitting && !screening, 'required_thickness_mm fitting_life_reference');
+        include(processFitting && !screening && ['tee','reducer'].includes(geometry), 'qualification_tag qualification_reference qualification_temperature_F qualification_points');
+        include(processFitting && !screening && geometry === 'elbow', 'bend_radius_in bend_position allowance_mm bend_design_reference E_quality W_reduction Y_coefficient');
         const policy = row.input_trace?.interval_policy;
         const workbookPolicy = (policy?.reference && !policy.reference.startsWith('API 570')) ||
             (policy?.interval_fraction_reference?.includes('!') && policy?.interval_cap_years_reference?.includes('!'));
-        const api570Applies = process && !simplified && ['process_piping','production_flowline'].includes(get('code_asset_type'));
-        include(supported && !simplified && !workbookPolicy &&
+        const api570Applies = pipeInputs && !simplified && ['process_piping','production_flowline'].includes(get('code_asset_type'));
+        include(supported && !screening && !simplified && !workbookPolicy &&
             !(api570Applies && get('api570_ut_class')), 'interval_fraction interval_cap_years');
         include(api570Applies && !workbookPolicy, 'api570_ut_class');
         include(gas || liquid || process || processFitting, 'D_outside_in');
+        include(gas || liquid || process, 'structural_class structural_temperature');
         include(process, 'pipe_method');
         include(simplified, 'nominal_thickness_mm');
-        include(process && !simplified, 'selected_interval_years allowance_mm');
-        include(process && !simplified, 'E_quality W_reduction Y_coefficient');
+        include(process && !simplified, 'selected_interval_years');
+        include(pipeInputs && !simplified, 'allowance_mm');
+        include(pipeInputs && !simplified, 'E_quality W_reduction Y_coefficient');
         include(vesselMaterial || gas, 'product_form');
         include(vesselNozzle, 'material');
         include(vesselMaterial && get('product_form') === 'forging', 'material_condition_reference');
         include(vesselMaterial && get('product_form') === 'forging' && /182.*F316/i.test(get('material')), 'material_thickness_mm');
-        include(process || vesselMaterial || gas, 'temperature_F');
+        include(pipeInputs || vesselMaterial || gas, 'temperature_F');
         include(process || vesselMaterial || processFitting, 'S_allow_psi');
         include(supported || processFitting || vesselNozzle, 'material_reference');
-        include(vessel, 'D_inside_in E_joint');
+        include(vessel, 'E_joint');
+        include(vessel && geometry !== 'standard_torispherical_head', 'D_inside_in');
+        include(vessel && geometry === 'standard_torispherical_head', 'L_inside_crown_mm');
         include(gas || liquid, 'SMYS_psi E_weld');
         include(gas, 'gas_basic_class F_class T_temp');
         include(liquid, 'F_design');
-        for (const control of form.querySelectorAll('#methodFields [name]')) {
+        for (const control of form.querySelectorAll('#methodFields [name], [data-quick-input]')) {
             control.disabled = !fields.has(control.name);
             control.closest('label').hidden = control.disabled;
         }
@@ -799,7 +1029,13 @@ function bindReferenceSelectors(form, row) {
         material.closest('label').hidden = !lookup;
         temperature.closest('label').hidden = !(process || processFitting || vesselMaterial || gas);
         preview.hidden = !lookup;
-        form.querySelector('#methodHint').textContent = supported ? '' : code === 'API 650'
+        form.querySelector('#methodHint').textContent = simplified
+            ? 'Workbook Row 7 uses fixed E = 1, W = 1 and Y = 0.4. Confirm these assumptions for this location.'
+            : process ? 'Pressure comes from the design record. Allowable stress and factors depend on the applicable material, weld and temperature basis.'
+            : supported ? 'Use the documented equipment dimensions, design pressure and applicable code factors.'
+            : processFitting ? (geometry === 'elbow' ? 'Bend pressure requires documented geometry and measured bend position.'
+                : 'Fitting pressure requires an applicable qualification or documented limit tied to this UT location.')
+            : vesselNozzle ? 'Nozzle pressure requires a reviewed component assessment. Vessel assessments combines documented component capacities at a common datum.' : code === 'API 650'
             ? 'Use Tank assessments for tank inputs and calculations.'
             : 'Choose the code and a supported component geometry to see its inputs.';
     }
@@ -820,35 +1056,72 @@ function bindReferenceSelectors(form, row) {
         if (detected && !materials.includes(detected)) materials.unshift(detected);
         const workbookGrade = row.workbook_review?.detected_material;
         if (workbookGrade && !materials.includes(workbookGrade)) materials.push(workbookGrade);
-        options(material.id, materials.map(value => [value, value]), get('material'),
-            materials.length ? 'Choose a grade' : 'No library grades for this selection');
-        material.disabled ||= !materials.length;
+        form.querySelector('#referenceMaterialOptions').innerHTML = materials
+            .map(grade => `<option value="${esc(grade)}"></option>`).join('');
         const points = rows.filter(row => row.material_token === get('material').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^ASTM/, '').replace(/GRADE|GR/g, '')).map(row => [
             row.temperature_F, row.temperature_F + ' °F']).filter(([value], index, entries) => entries.findIndex(([point]) => point === value) === index);
         if (gas) points.push(...[250,300,350,400,450].map(value => [String(value), value + ' °F']));
         points.sort(([a], [b]) => Number(a) - Number(b));
-        if (!get('temperature_F') && points.length && !field('temperature_F').disabled) {
-            field('temperature_F').value = points[0][0];
-        }
+        field('temperature_F').placeholder = state.ambient_temperature.label;
         options(temperature.id, points, get('temperature_F'), points.length ? 'Choose a temperature' : 'Enter temperature below');
         temperature.disabled = !points.length;
         if (preview.hidden) return;
-        preview.textContent = 'Checking reference values…';
+        preview.textContent = 'Checking workbook and code defaults…';
         try {
             const response = await fetch('/api/workspace/reference_preview', {
                 method:'POST', headers:{'Content-Type':'application/json'},
-                body:JSON.stringify({values:{...Object.fromEntries(new FormData(form)), code_edition:edition}}),
+                body:JSON.stringify({
+                    selected_ut_only: workspace()?.comparison.selected_ut_only === true,
+                    straight_pipe_fitting_screen: workspace()?.comparison.straight_pipe_fitting_screen === true,
+                    values: {...Object.fromEntries(new FormData(form)), code_edition: edition},
+                }),
             });
             const result = await response.json();
             if (!response.ok) throw Error(result.error || 'Reference lookup failed');
             if (current !== generation) return;
-            for (const key of ['S_allow_psi', 'E_quality', 'W_reduction', 'Y_coefficient']) field(key).placeholder = '';
+            for (const key of ['S_allow_psi', 'E_quality', 'W_reduction', 'Y_coefficient', 'SMYS_psi', 'F_class', 'T_temp']) field(key).placeholder = '';
             for (const entry of result.entries) {
                 if (entry.key) field(entry.key).placeholder = entry.value + ' · library';
             }
-            preview.innerHTML = result.entries.map(entry =>
-                `<div><strong>${esc(entry.label)}: ${esc(entry.value)}</strong> <small>${esc(entry.reference)} ${esc((entry.notes||[]).join(' '))}</small></div>`).join('')
-                || 'No automatic value for this selection. Enter a reviewed value if required.';
+            const ambient = !field('temperature_F').disabled && edition === state.default_code_editions[get('code_family')]
+                && ['ASME B31.3','ASME B31.8','ASME VIII-1'].includes(get('code_family'));
+            const sourceOf = key => {
+                const fromUT = row.ut_dimensions?.[key];
+                return fromUT && String(fromUT.value) === String(get(key)) ? 'UT sheet · ' + fromUT.cell : 'Entered or saved value';
+            };
+            const defaults = [
+                ['Outside diameter', get('D_outside_in'), 'in', sourceOf('D_outside_in')],
+                ['Nominal wall', get('nominal_thickness_mm'), 'mm', sourceOf('nominal_thickness_mm')],
+                ['Design metal temperature', get('temperature_F') || (ambient ? state.ambient_temperature.label : ''),
+                    get('temperature_F') ? '°F' : '', get('temperature_F') ? 'Entered or saved value' : 'Assumption · replace if needed'],
+                ['Measured corrosion rate', row.history_confirmed ? row.apparent_rate_mm_year : null, 'mm/year', row.source_row_history ? 'Previous and current UT on the same workbook row' : 'Confirmed UT history'],
+            ].filter(([, value]) => value != null && value !== '');
+            preview.innerHTML = '<strong>Values the calculator can fill</strong>' + [
+                ...defaults.map(([label, value, unit, ref]) =>
+                    `<div>${esc(label)}: ${esc(value)} ${esc(unit)} ${ref ? `<small>· ${esc(ref)}</small>` : ''}</div>`),
+                ...result.entries.map(entry =>
+                    `<div>${esc(entry.label)}: ${esc(entry.value)} <small>· ${esc(entry.reference)} ${esc((entry.notes||[]).join(' '))}</small></div>`),
+                ...result.missing.map(reason => `<div class="input-warning">${esc(reason)}</div>`),
+            ].join('');
+            const needed = [];
+            if (!field('D_outside_in').disabled && !get('D_outside_in') && !row.ut_dimensions?.D_outside_in) {
+                needed.push(['D_outside_in','Enter outside diameter']);
+            }
+            if (!field('E_quality').disabled && !get('E_quality') &&
+                    ((screeningMode() && !result.entries.some(entry => entry.key === 'E_quality')) ||
+                        result.missing.some(reason => reason.includes('quality factor E')))) {
+                needed.push(['E_quality','Enter quality factor E']);
+            }
+            for (const [key, caption] of needed) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = caption;
+                button.onclick = () => {
+                    form.querySelector('[data-advanced-inputs]').open = true;
+                    field(key).focus();
+                };
+                preview.append(button);
+            }
         } catch (error) {
             if (current === generation) preview.textContent = error.message;
         }
@@ -861,16 +1134,24 @@ function bindReferenceSelectors(form, row) {
 
     field('code_edition').addEventListener('input', () => {
         clearMaterialProperties();
+        field('T_temp').value = '';
         refresh();
     });
+    field('temperature_F').addEventListener('input', () => {
+        field('temperature_F').dataset.edited = 'yes';
+        field('T_temp').value = '';
+        clearMaterialProperties();
+    });
     form.addEventListener('change', event => {
-        if (event.target === field('code_family')) field('code_edition').value = '';
-        if (event.target === field('gas_basic_class') && get('gas_basic_class') !== 'manual') field('F_class').value = '';
-        if (event.target === material && material.value) {
-            field('material').value = material.value;
-            if (get('code_family') === 'ASME VIII-1' && !get('product_form')) field('product_form').value = 'plate';
+        if (event.target === field('code_family')) {
+            field('T_temp').value = '';
         }
-        if (event.target === temperature && temperature.value) field('temperature_F').value = temperature.value;
+        if (event.target === field('gas_basic_class') && get('gas_basic_class') !== 'manual') field('F_class').value = '';
+        if (event.target === temperature && temperature.value) {
+            field('temperature_F').value = temperature.value;
+            field('T_temp').value = '';
+        }
+        if (event.target === field('temperature_F')) field('temperature_F').dataset.edited = 'yes';
         if (['code_family','geometry','product_form','material','temperature_F','material_thickness_mm','material_condition_reference'].includes(event.target.name) ||
             event.target === material || event.target === temperature) {
             clearMaterialProperties();
@@ -879,16 +1160,20 @@ function bindReferenceSelectors(form, row) {
     });
     refresh();
 }
-function identityInputs(r){const i=r.match_identity||{},meta=[i.section||r.segment,i.joint?`Joint ${i.joint}`:'',i.band?`Band ${i.band}`:'',i.size?`NPS ${i.size}`:''].filter(Boolean).join(' · ');return `<div class="identity-summary"><strong>${esc(r.location||'Unassigned location')}</strong><small>${esc(meta||'Location details unavailable')}</small></div><div class="identity-actions"><details class="identity-editor"><summary>Edit match</summary><div class="identity-fields">${['section','joint','band','size'].map(k=>`<label class="identity-field">${esc(k)}<input data-identity="${k}" data-row="${esc(r.current_id)}" value="${esc(i[k]||'')}" aria-label="Matching ${k} for ${esc(r.location)}"></label>`).join('')}</div><button data-save-identity="${esc(r.current_id)}">Save match</button><small class="match-warning">${esc((r.match_flags||[]).join('; '))}</small></details><button class="detail-action" data-code="${esc(r.current_id)}">Code basis · ${esc(codeBasisStatus(r))}</button><button class="detail-action" data-detail="${esc(r.id)}">Calculation details</button></div>`;}
+function identityInputs(r){const i=r.match_identity||{},meta=[i.section||r.segment,i.joint?`Joint ${i.joint}`:'',i.band?`Band ${i.band}`:'',i.size?`NPS ${i.size}`:''].filter(Boolean).join(' · ');return `<div class="identity-summary"><strong>${esc(r.location||'Unassigned location')}</strong><small>${esc(meta||'Location details unavailable')}</small></div><div class="identity-actions"><details class="identity-editor"><summary>Edit match</summary><div class="identity-fields">${['section','joint','band','size'].map(k=>`<label class="identity-field">${esc(k)}<input data-identity="${k}" data-row="${esc(r.current_id)}" value="${esc(i[k]||'')}" aria-label="Matching ${k} for ${esc(r.location)}"></label>`).join('')}</div><button data-save-identity="${esc(r.current_id)}">Save match</button><small class="match-warning">${esc((r.match_flags||[]).join('; '))}</small></details><button class="detail-action" data-code="${esc(r.current_id)}">Calculate · ${esc(codeBasisStatus(r))}</button><button class="detail-action" data-detail="${esc(r.id)}">Calculation details</button></div>`;}
 function componentInput(r){const current=r.geometry||'unknown';return `<select data-component="${esc(r.current_id)}" aria-label="Component type for ${esc(r.location)}">${[...new Set(['unknown','straight_pipe','elbow','tee','reducer','fitting',current])].map(v=>`<option value="${v}" ${v===current?'selected':''}>${v.replaceAll('_',' ')}</option>`).join('')}</select>`;}
+function askForContinuity() {
+    return window.prompt('How did you confirm that both readings are from the same unchanged physical point? Enter a drawing, inspection map or review reference.')?.trim() || '';
+}
 function previousLabel(c){return `${c.identity.joint} / ${c.identity.band} / NPS ${c.identity.size||'?'} · ${c.date} · ${c.value} mm · ${c.cell}`;}
 function previousInput(r){const c=(workspace()?.previous_choices_by_section?.[r.previous_section]||[]).find(x=>x.id===r.previous_id);return `<select data-previous="${esc(r.current_id)}" data-previous-section="${esc(r.previous_section||'')}" aria-label="Previous reading for ${esc(r.location)}">${r.previous_id?`<option value="${esc(r.previous_id)}" selected>${esc(previousLabel(c||{identity:{joint:'',band:''},date:'',value:'',cell:''}))}</option>`:'<option value="">Choose previous UT…</option>'}</select>`;}
 function rowHtml(r, resultRow = r){
-const fitting = resultRow.fitting_progress;
+// The grid shows current screening inputs, not an older saved fitting snapshot.
+const fitting = r.routing?.status === 'STRAIGHT_PIPE_SCREENING_ONLY' ? r.fitting_progress : resultRow.fitting_progress;
 const screen = fitting?.straight_pipe_screen?.assessment ? fitting.straight_pipe_screen : null;
 const c=r.row7||{},fields=r.profile?.fields||{},i=r.input_trace?.inputs||{
 pd_psi:fields.P_psi?.value,od_in:fields.D_outside_in?.value,nominal_mm:fields.nominal_thickness_mm?.value,
-structural_mm:r.input_trace?.overrides?.structural_minimum_mm,selected_cr:r.input_trace?.overrides?.adopted_rate_mm_year},dims=state.dimensions.filter(d=>d.family==='ferritic'&&!d.issues.length),result=c.result?`DRAFT / NOT VALIDATED · ${c.result}`:screen?.assessment ? 'Draft straight-pipe screening' : resultRow.mawp_MPa != null || resultRow.forecast_mawp_MPa != null ? 'Draft pressure available' : r.reviewed ? 'Inputs needed' : 'Review inputs',resultClass='review';
+structural_mm:r.input_trace?.overrides?.structural_minimum_mm ?? r.profile?.fields?.structural_minimum_mm?.value,selected_cr:r.input_trace?.overrides?.adopted_rate_mm_year},dims=state.dimensions.filter(d=>d.family==='ferritic'&&!d.issues.length),result=c.result?`DRAFT / NOT VALIDATED · ${c.result}`:screen?.assessment ? 'Draft straight-pipe screening' : resultRow.mawp_MPa != null || resultRow.forecast_mawp_MPa != null ? 'Draft pressure available' : r.reviewed ? 'Inputs needed' : 'Review inputs',resultClass='review';
 const forecast = resultRow.forecast_mawp_MPa == null ? null : Number(resultRow.forecast_mawp_MPa) / 0.006894757293;
 const currentPressure = screen?.pressure_psi ?? fitting?.bend_pressure_psi ?? fitting?.qualified_current_pressure_psi ??
     (resultRow.outputs?.trace?.mawp_MPa?.horizon_basis === 'current_measurement' && resultRow.mawp_MPa != null
@@ -904,11 +1189,12 @@ const b313Factors = r.code_family === 'ASME B31.3' ? [
     ['Y', screen?.y_coefficient ?? factors.Y_coefficient?.value ?? r.input_trace?.overrides?.Y_coefficient],
 ].filter(([, value]) => value != null).map(([label, value]) => label + ': ' + num(value)) : [];
 const rowResult = `<span class="result-badge ${resultClass}">${esc(result)}</span>
+    ${screen?.quality_factor_basis?.startsWith('Assumed') ? '<small class="screening-basis">E = 1 assumed · not a fitting rating</small>' : ''}
     ${rowActions(r, resultRow, screen)}`;
 return `<tr data-row-id="${esc(r.current_id)}"><td class="select-cell">${r.current_id?`<input type="checkbox" data-select="${esc(r.current_id)}" ${selected.has(r.current_id)?'checked':''} aria-label="Select ${esc(r.location)}">`:''}</td><td class="identity-cell">${identityInputs(r)}</td><td class="pinned-results"><div class="result-metrics">
 <span>${wholePressure(projectedPressure ?? currentPressure)}${projectedPressure != null || currentPressure != null ? `<small>${projectedPressure != null ? 'Forecast' : 'Current'}${screen ? ' · screening' : ''}</small>` : ''}</span>
-<span>${num(life, 1)}</span><span>${esc(due || '—')}</span></div></td>
-<td class="result-cell">${rowResult}</td><td>${componentInput(r)}</td><td class="reading-cell"><div class="ut-reading"><small class="ut-date">${esc(r.previous_inspection_date||'Date missing')}</small>${reading(r.previous_id,r.previous_thickness_mm,'Previous')}</div><div class="previous-match">${previousInput(r)}</div></td><td class="reading-cell"><div class="ut-reading"><small class="ut-date">${esc(r.inspection_date||'Date missing')}</small>${reading(r.current_id,r.current_thickness_mm,'Current')}</div></td><td class="material-cell">${rowSelect(r,'material',r.material,materialGrades([r]))}<small class="allowable-stress">S: ${num(c.s_psi||r.S_allow_psi)}</small>${b313Factors.length ? `<small>${b313Factors.join(' · ')}</small>` : ''}</td><td class="size-cell"><div class="size-controls">${rowSelect(r,'nps',r.nps,dims.map(d=>d.nps))}${rowSelect(r,'schedule',r.schedule,dims.filter(d=>d.nps===r.nps).map(d=>d.schedule))}</div></td><td class="advanced-column">${edit(r,'P_psi',i.pd_psi)}</td><td class="advanced-column">${edit(r,'D_outside_in',i.od_in)}</td><td class="advanced-column">${edit(r,'nominal_thickness_mm',i.nominal_mm)}</td><td class="advanced-column">${edit(r,'structural_minimum_mm',i.structural_mm)}</td><td class="advanced-column">${edit(r,'adopted_rate_mm_year',i.selected_cr)}</td> ${[
+<span>${num(life, 1)}</span><span>${esc(due || '—')}${due && screen?.inspection_class ? `<small>Class ${esc(screen.inspection_class)} · draft screening</small>` : due && r.input_trace?.interval_policy?.service_class ? `<small>Class ${esc(r.input_trace.interval_policy.service_class)} · draft</small>` : ''}</span></div></td>
+<td class="result-cell">${rowResult}</td><td>${componentInput(r)}</td><td class="reading-cell"><div class="ut-reading"><small class="ut-date">${esc(r.previous_inspection_date||'Date missing')}</small>${reading(r.previous_id,r.previous_thickness_mm,'Previous')}</div><div class="previous-match">${previousInput(r)}</div>${r.source_row_history ? '<small title="Both readings are on the same workbook row">Same-row UT pair</small>' : ''}</td><td class="reading-cell"><div class="ut-reading"><small class="ut-date">${esc(r.inspection_date||'Date missing')}</small>${reading(r.current_id,r.current_thickness_mm,'Current')}</div></td><td class="material-cell">${rowSelect(r,'material',r.material,materialGrades([r]))}<small class="allowable-stress" title="${esc(fields.S_allow_psi?.basis || '')}">S: ${num(r.S_allow_psi)}</small>${b313Factors.length ? `<small>${b313Factors.join(' · ')}</small>` : ''}</td><td class="size-cell"><div class="size-controls">${rowSelect(r,'nps',r.nps,dims.map(d=>d.nps))}${rowSelect(r,'schedule',r.schedule,dims.filter(d=>d.nps===r.nps).map(d=>d.schedule))}</div></td><td class="advanced-column">${edit(r,'P_psi',i.pd_psi)}</td><td class="advanced-column">${edit(r,'D_outside_in',i.od_in)}</td><td class="advanced-column">${edit(r,'nominal_thickness_mm',i.nominal_mm)}</td><td class="advanced-column">${edit(r,'structural_minimum_mm',i.structural_mm)}</td><td class="advanced-column">${edit(r,'adopted_rate_mm_year',i.selected_cr)}</td> ${[
     [screen?.pressure_wall_mm ?? c.pressure_mm ?? resultRow.pressure_thickness_mm, true, value => num(value, 1)],
     [screen?.required_wall_mm ?? c.required_mm ?? resultRow.required_thickness_mm, false, value => num(value, 1)],
     [c.calculated_cr ?? resultRow.apparent_rate_mm_year, false, rateLabel],
@@ -916,25 +1202,6 @@ return `<tr data-row-id="${esc(r.current_id)}"><td class="select-cell">${r.curre
     [screen?.interval_years ?? c.interval ?? resultRow.inspection_interval_years, true, value => num(value, 1)],
     [screen?.pressure_trace?.net_thickness_mm ?? c.mawp_thickness_mm ?? resultRow.outputs?.trace?.forecast_mawp_MPa?.net_thickness_mm, true, value => num(value, 1)],
 ].map(([value, advanced, format]) => `<td class="${advanced ? 'advanced-column' : ''}">${format(value)}</td>`).join('')}<td>${wholePressure(currentPressure)}</td></tr>`;}
-function syncTableScroll() {
-    const rail = $('tableXScroll'), scroller = $('tableScroll'), table = $('locations');
-    const headers = [...table.tHead.rows[0].cells];
-    const pinned = headers.slice(0, 3).reduce((width, cell) => width + cell.offsetWidth, 0);
-    const last = headers.slice(3).findLast(cell => cell.offsetWidth);
-    const width = scroller.clientWidth;
-    const tableWidth = table.offsetWidth;
-    scroller.style.setProperty('--grid-width', width + 'px');
-    scroller.style.setProperty('--grid-pinned', pinned + 'px');
-    scroller.style.setProperty('--grid-table-width', tableWidth + 'px');
-    scroller.style.setProperty('--grid-end-padding', Math.max(0, width - pinned - (last?.offsetWidth || 0)) + 'px');
-    rail.firstElementChild.style.width = scroller.scrollWidth + 'px';
-    rail.hidden = scroller.scrollWidth <= width + 1;
-    syncTableScrollFrom(scroller, rail);
-}
-
-function syncTableScrollFrom(source, target) {
-    if (Math.abs(target.scrollLeft - source.scrollLeft) > 1) target.scrollLeft = source.scrollLeft;
-}
 const inputTargets = {
     'Match the previous UT reading': '[data-previous]',
     'Design pressure': '[data-engineering="P_psi"]',
@@ -951,8 +1218,10 @@ function rowActions(row, resultRow, screen) {
     const progress = resultRow.fitting_progress;
     const fittingIssues = row.fitting_progress?.screening_missing ?? progress?.screening_missing ?? (progress && !screen
         ? [...(progress.missing || []), ...(progress.pressure_missing || [])] : []);
-    const issues = [...new Set([...missing, ...notes, ...fittingIssues])];
-    if (resultRow.issues?.includes('ADOPTED_RATE_POLICY_REVIEW'))
+    const issues = [...new Set([...missing, ...notes, ...fittingIssues.filter(issue =>
+        issue !== 'Confirm paired UT history or enter a reviewed assumed rate and reference.' ||
+        !missing.includes('Confirm paired UT history for remaining life'))])];
+    if (resultRow.issues?.includes('ADOPTED_RATE_POLICY_REVIEW') && !issues.includes('Review corrosion rate after an increase in measured wall'))
         issues.push('Review corrosion rate after an increase in measured wall');
     return issues.map(issue => `<button type="button" class="input-link"
         data-fix-input="${esc(issue)}">${esc(issue)}</button>`).join('');
@@ -970,6 +1239,8 @@ function readiness(row) {
         if (resolved == null || resolved === '') missing.push(label);
     };
     if (!row.previous_id) missing.push('Match the previous UT reading');
+    else if (!row.history_confirmed && !row.adopted_rate_mm_year && !row.fitting_progress?.straight_pipe_screen?.rate_mm_year)
+        missing.push('Confirm paired UT history for remaining life');
     if ((row.previous_id && !row.previous_inspection_date) || !row.inspection_date) missing.push('Confirm inspection dates');
 
     const code = row.code_family;
@@ -989,10 +1260,11 @@ function readiness(row) {
         requireValue('structural_minimum_mm', 'Structural minimum thickness');
         requireValue('material', 'Material specification and grade');
         if (vessel) {
-            requireValue('D_inside_in', 'Inside diameter');
+            if (row.geometry === 'standard_torispherical_head') requireValue('L_inside_crown_mm', 'Inside crown radius');
+            else requireValue('D_inside_in', 'Inside diameter');
             requireValue('E_joint', 'Joint efficiency');
-            if (!['shell', 'cylindrical_shell', 'ellipsoidal_head_2to1'].includes(row.geometry)) {
-                missing.push('Confirm supported vessel geometry');
+            if (!['shell', 'cylindrical_shell', 'ellipsoidal_head_2to1', 'standard_torispherical_head'].includes(row.geometry)) {
+                missing.push('Use the component calculator or a reviewed head assessment for this geometry');
             }
         } else {
             requireValue('D_outside_in', 'Outside diameter or NPS and schedule');
@@ -1014,7 +1286,7 @@ function readiness(row) {
         const strength = pipeline ? 'SMYS_psi' : 'S_allow_psi';
         if ((value(strength) == null || value(strength) === '') && !(pipeline && row.input_trace?.normalized_design?.SMYS_MPa?.reference)) {
             if (pipeline) missing.push(code === 'ASME B31.8' ? 'API 5L grade and pipe manufacturing type, or reviewed SMYS' : 'Specified minimum yield strength (SMYS)');
-            else if (vessel) missing.push('Plate product form and design temperature, or reviewed allowable stress');
+            else if (vessel) missing.push('Documented product form and design temperature, or reviewed allowable stress');
             else missing.push('Allowable stress S');
         }
     }
@@ -1026,23 +1298,29 @@ function readiness(row) {
     if (row.issues?.includes('PROFILE_CURRENT_CONFLICT')) notes.push('Resolve the conflict between the source record and measured UT.');
     if (row.input_trace?.basis !== 'row7' && row.issues?.includes('INSPECTION_POLICY_REQUIRED')) {
         missing.push(pipe && ['process_piping','production_flowline'].includes(row.code_asset_type)
-            ? 'Next inspection only: select the API 570 class if it applies, or enter the interval policy'
+            ? row.input_trace?.overrides?.api570_ut_class === '4' ? 'Class 4: use the owner-operator inspection plan.' : 'Choose API 570 service class in Code basis'
             : 'Enter the applicable inspection interval policy');
     }
-    if (row.previous_id && Number(row.previous_thickness_mm) <= Number(row.current_thickness_mm) &&
+    if (row.history_confirmed && row.previous_id && Number(row.previous_thickness_mm) <= Number(row.current_thickness_mm) &&
         row.routing?.status === 'ROUTE_SELECTED') {
         const rate = value('adopted_rate_mm_year');
         if (!(Number(rate) > 0)) missing.push('Enter a positive selected corrosion rate');
     }
 
-    const sourced = ['S_allow_psi', 'SMYS_psi', 'D_outside_in', 'nominal_thickness_mm', 'temperature_F']
-        .filter(key => fields[key]?.kind === 'reference_derived' && fields[key]?.value != null)
+    const sourced = ['S_allow_psi', 'SMYS_psi', 'D_outside_in', 'nominal_thickness_mm', 'temperature_F', 'structural_minimum_mm']
+        .filter(key => ['reference_derived', 'assumption'].includes(fields[key]?.kind) && fields[key]?.value != null)
         .map(key => {
             const labels = {S_allow_psi:'Allowable stress (psi)', SMYS_psi:'SMYS (psi)',
-                D_outside_in:'OD (in)', nominal_thickness_mm:'Nominal wall (mm)', temperature_F:'Temperature (°F)'};
+                D_outside_in:'OD (in)', nominal_thickness_mm:'Nominal wall (mm)', temperature_F:'Temperature (°F)', structural_minimum_mm:'Structural wall (mm)'};
             return [labels[key], fields[key].value, fields[key].basis];
         });
     const design = row.input_trace?.normalized_design || {};
+    for (const [key, label] of Object.entries({E_quality:'Quality factor E', W_reduction:'Weld factor W', Y_coefficient:'Coefficient Y'})) {
+        if (design[key]?.reference && overrides[key] == null) sourced.push([label, design[key].value, design[key].reference]);
+    }
+    for (const issue of row.issues || []) {
+        if (issue.includes('RP 574 Annex D')) notes.push(issue);
+    }
     if (design.SMYS_MPa?.reference) sourced.push(['SMYS (psi)', design.SMYS_MPa.value_psi, design.SMYS_MPa.reference]);
     if (design.F_class?.reference) sourced.push(['Basic design factor F', design.F_class.value, design.F_class.reference]);
     if (design.T_temp?.reference) sourced.push(['Temperature factor T', design.T_temp.value, design.T_temp.reference]);
@@ -1122,7 +1400,7 @@ function renderReadiness(rows = visible()) {
 
 function table(){const rows=visible();
 const latest = workspace()?.results?.[0];
-const savedRows = new Map(latest && !latest.stale ? latest.rows.map(row => [row.current_id, row]) : []);const selectedRows=rows.filter(row=>selected.has(row.current_id));options('materialGrade',materialGrades(selectedRows.length ? selectedRows : rows).map(grade=>[grade,grade]),$('materialGrade').value,'Keep existing');renderReadiness(rows);$('locations').querySelector('tbody').innerHTML=rows.map(row => rowHtml(row, savedRows.get(row.current_id))).join('');$('selectedCount').textContent=selected.size+' selected';$('rowCount').textContent=rows.length+' of '+(workspace()?.rows.length||0)+' locations';const ids=rows.map(r=>r.current_id).filter(Boolean);$('selectAll').checked=ids.length>0&&ids.every(id=>selected.has(id));$('selectAll').indeterminate=ids.some(id=>selected.has(id))&&!$('selectAll').checked;$('inputScope').textContent=selected.size===1?'Batch inputs · one selected reading':'Batch inputs · '+selected.size+' selected readings';requestAnimationFrame(syncTableScroll);}
+const savedRows = new Map(latest && !latest.stale ? latest.rows.map(row => [row.current_id, row]) : []);const selectedRows=rows.filter(row=>selected.has(row.current_id));options('materialGrade',materialGrades(selectedRows.length ? selectedRows : rows).map(grade=>[grade,grade]),$('materialGrade').value,'Keep existing');renderReadiness(rows);$('locations').querySelector('tbody').innerHTML=rows.map(row => rowHtml(row, savedRows.get(row.current_id))).join('');$('selectedCount').textContent=selected.size+' selected';$('rowCount').textContent=rows.length+' of '+(workspace()?.rows.length||0)+' locations';const ids=rows.map(r=>r.current_id).filter(Boolean);$('selectAll').checked=ids.length>0&&ids.every(id=>selected.has(id));$('selectAll').indeterminate=ids.some(id=>selected.has(id))&&!$('selectAll').checked;$('inputScope').textContent=selected.size===1?'Batch inputs · one selected reading':'Batch inputs · '+selected.size+' selected readings';}
 function reading(id,value,label){return id?`<input class="reading" type="number" min="0" step="any" data-reading="${esc(id)}" value="${esc(value)}" aria-label="${label} UT">`:'—';}
 function dimensions(){if(!state)return;const nps=$('nps').value,schedule=$('schedule').value;const rows=state.dimensions.filter(d=>d.family===$('pipeFamily').value);options('nps',[...new Set(rows.map(d=>d.nps))].map(n=>[n,n+' in']),nps,'Custom / keep existing');options('schedule',rows.filter(d=>d.nps===$('nps').value).map(d=>[d.schedule,d.schedule+(d.issues.length?' · unavailable':'')]),schedule,'Keep existing');const d=dimension();$('dimensions').textContent=d?`${d.od_in} in OD · ${d.nominal_mm} mm nominal${d.issues.length?' · reference discrepancy; choose another entry':''}`:'Select size and schedule, or enter custom dimensions.';}
 function dimension(){return state?.dimensions.find(d=>d.family===$('pipeFamily').value&&d.nps===$('nps').value&&d.schedule===$('schedule').value);}
@@ -1131,7 +1409,6 @@ function requireSelected(){if(selected.size)return true;message('Select one or m
 $('showEngineeringColumns').onchange = event => {
     closeRowEditor();
     $('locations').classList.toggle('show-engineering', event.target.checked);
-    requestAnimationFrame(syncTableScroll);
 };
 function closeRowEditor() {
     $('locations').querySelector('.row-editor')?.remove();
@@ -1158,6 +1435,22 @@ $('locations').addEventListener('click', event => {
     if (!button) return;
     const row = button.closest('[data-row-id]');
     const issue = button.dataset.fixInput;
+    if (issue === 'Confirm paired UT history for remaining life') {
+        const check = row.querySelector('[data-select]');
+        if (!check.checked) check.click();
+        const evidence = $('historyEvidence');
+        if (evidence.closest('details')) evidence.closest('details').open = true;
+        evidence.focus();
+        evidence.scrollIntoView({block:'center'});
+        return;
+    }
+    if (issue === 'Choose API 570 service class in Code basis') {
+        selected = new Set([row.dataset.rowId]);
+        table();
+        batchCodeEditor('selected');
+        $('batchCodeBasisForm')?.elements.api570_ut_class.focus();
+        return;
+    }
     const target = inputTargets[issue] && row.querySelector(inputTargets[issue]);
     if (target) {
         if (target.closest('.advanced-column')) {
@@ -1229,7 +1522,7 @@ $('locations').addEventListener('click', event => {
     control?.scrollIntoView({block:'nearest', inline:'nearest'});
 });
 
-function detail(id){const r=workspace().rows.find(r=>r.id===id);if(!r)return;$('drawer').hidden=false;$('details').innerHTML=`<h2>${esc(r.location)}</h2><button id="editRow">Edit this row only</button>${r.current_id&&!r.previous_id?'<button id="pairRow">Use previous UT on same source row</button>':''}<p>Previous: ${esc(r.previous_inspection_date)} · ${esc(r.previous_cell)}<br>Current: ${esc(r.inspection_date)} · ${esc(r.current_cell)}</p><p>CR = (previous − current) / ((current date − previous date) / 365). Use selected CR only when calculated CR ≤ 0.</p><p>Required = MAX(pressure thickness, structural thickness).<br>Life = (current − required) / CR used.<br>Interval = MIN(10, life / 2).<br>t in MAWP = current − 2 × CR used × interval.</p><pre>${esc(JSON.stringify(r.row7||r.issues,null,2))}</pre>`;if($('pairRow'))$('pairRow').onclick=async()=>{await action('pair',{id:r.current_id});$('drawer').hidden=true;};$('editRow').onclick=()=>{selected=new Set([r.current_id]);$('batchForm').reset();const i=r.input_trace?.inputs||{};const fields={material:i.material,P_psi:i.pd_psi,D_outside_in:i.od_in,nominal_thickness_mm:i.nominal_mm,structural_minimum_mm:i.structural_mm,adopted_rate_mm_year:i.selected_cr,segment:r.segment};for(const [key,value] of Object.entries(fields))$('batchForm').elements.namedItem(key).value=value??'';dimensions();$('drawer').hidden=true;document.querySelector('.batch-panel').open=true;table();};}
+function detail(id){const r=workspace().rows.find(r=>r.id===id);if(!r)return;$('drawer').hidden=false;$('details').innerHTML=`<h2>${esc(r.location)}</h2><button id="editRow">Edit this row only</button>${r.current_id&&!r.previous_id&&!workspace().comparison.cross_sheet?'<button id="pairRow">Use previous UT on same source row</button>':''}<p>Previous: ${esc(r.previous_inspection_date)} · ${esc(r.previous_cell)}<br>Current: ${esc(r.inspection_date)} · ${esc(r.current_cell)}</p><p>Evaluation method: ${r.input_trace?.basis === 'row7' ? 'Row 7 workbook example' : esc(r.rule || 'Awaiting applicable method')}</p><p>Open Calculations after running the sheet to review the saved equations and input sources.</p>`;if($('pairRow'))$('pairRow').onclick=async()=>{const reason=askForContinuity();if(!reason)return;if(await action('pair',{id:r.current_id,reason}))$('drawer').hidden=true;};$('editRow').onclick=()=>{selected=new Set([r.current_id]);$('batchForm').reset();const i=r.input_trace?.inputs||{};const fields={material:i.material,P_psi:i.pd_psi,D_outside_in:i.od_in,nominal_thickness_mm:i.nominal_mm,structural_minimum_mm:i.structural_mm,adopted_rate_mm_year:i.selected_cr,segment:r.segment};for(const [key,value] of Object.entries(fields))$('batchForm').elements.namedItem(key).value=value??'';dimensions();$('drawer').hidden=true;document.querySelector('.batch-panel').open=true;table();};}
 function results() {
     const w = workspace();
     if (!w) return;
@@ -1299,18 +1592,106 @@ async function showCalculations() {
 
 document.querySelectorAll('[data-screen]').forEach(button => {
     button.onclick = () => {
+        if (button.dataset.screen === 'import') return chooseWorksheet();
         if (button.dataset.screen !== 'workspace' || workspace()) navigate(button.dataset.screen);
     };
 });
 $('backToInspection').onclick = () => navigate(workspace() ? 'workspace' : 'import');
-$('source').onchange = sheets;
-$('openSheet').onclick = async () => {
-    if (!$('source').value || !$('sheet').value) return message('Choose a workbook and UT sheet.', true);
-    const opened = await action('import', {source_id:$('source').value, sheet:$('sheet').value,
-        straight_pipe_fitting_screen:$('fittingImportMode').value === 'pipe'});
-    if (opened?.comparison_id && !opened.reused) batchCodeEditor();
-    else if (opened && !opened.comparison_id) navigate('import');
+let workbookScanVersion = 0;
+function clearWorkbookScan(){
+    workbookScanVersion++;
+    $('scanOverview').textContent = '';
+    options('crossPrevious', [], ''); options('crossCurrent', [], '');
+}
+$('source').onchange = () => { sheets(); clearWorkbookScan(); sheetStatus(); };
+function chooseWorksheet(focus = false) {
+    $('drawer').hidden = true;
+    closeRowEditor();
+    navigate('import');
+    if (focus) $('sheet').focus();
+}
+$('switchSheet').onclick = () => chooseWorksheet(true);
+$('previousSource').onchange = clearWorkbookScan;
+$('scanWorkbook').onclick = async () => {
+    clearWorkbookScan();
+    const version = workbookScanVersion;
+    const source = $('source').value, prior = $('previousSource').value || source;
+    if (!source) return message('Choose an imported current workbook.', true);
+    $('scanWorkbook').disabled = true;
+    try {
+        const fresh = await workspaceRequest('scan_workbook',{source_id:source});
+        const earlier = prior === source ? fresh : await workspaceRequest('scan_workbook',{source_id:prior});
+        if (version !== workbookScanVersion || $('source').value !== source ||
+                ($('previousSource').value || source) !== prior) return;
+        const filename = id => state.sources.find(s=>s.source_id===id)?.file_name || 'Workbook';
+        const scans = prior === source ? [[source,fresh]] : [[prior,earlier],[source,fresh]];
+        $('scanOverview').innerHTML = '<table><thead><tr><th>Workbook / sheet</th><th>Readings</th><th>Review</th></tr></thead><tbody>' +
+            scans.flatMap(([id, data]) => data.sheets.map(row => `<tr><td>${esc(filename(id))} · ${esc(row.sheet)} · ${esc(row.visibility)}</td><td>${row.readings}</td><td>${esc(row.notices.join(' '))}</td></tr>`)).join('') + '</tbody></table>';
+        const choices = data => data.sheets.flatMap(row => row.campaigns.filter(c => c.date).map(c => [
+            JSON.stringify([row.sheet,c.campaign]), row.sheet + ' · ' + c.date + ' · ' + c.count + ' readings']));
+        options('crossPrevious', choices(earlier), ''); options('crossCurrent', choices(fresh), '');
+    } catch (error) { message(error.message,true); }
+    finally { $('scanWorkbook').disabled = false; }
 };
+$('compareSheets').onclick = () => {
+    const source = $('source').value, prior = $('previousSource').value || source;
+    const old = $('crossPrevious').value, current = $('crossCurrent').value;
+    if (!source || !old || !current) return message('Scan and choose both worksheet campaigns.', true);
+    return action('compare_sheets',{source_id:source,previous_source_id:prior,
+        previous:JSON.parse(old),current:JSON.parse(current)});
+};
+$('mapSheet').onsubmit = async event => {
+    event.preventDefault();
+    const source = $('source').value, sheet = $('sheet').value;
+    if (!source || !sheet) return message('Choose the workbook and sheet first.',true);
+    const mapping = Object.fromEntries(new FormData(event.target));
+    mapping.confirmed = mapping.confirmed === 'on';
+    mapping.unit = 'mm';
+    const data = await action('map_sheet',{source_id:source,sheet,mapping});
+    if (data) {
+        clearWorkbookScan();
+        if (!data.comparison_id) navigate('import');
+    }
+};
+let openingWorksheet = false;
+async function openSelectedWorksheet() {
+    const source = $('source').value, sheet = $('sheet').value;
+    if (openingWorksheet || !source || !sheet) return;
+    openingWorksheet = true;
+    $('source').disabled = $('sheet').disabled = $('openSheet').disabled = true;
+    const previous = workspace()?.comparison.current_selection;
+    const wasOpen = previous?.[0] === source && previous?.[1] === sheet;
+    sheetStatus('Opening ' + sheet + '…');
+    try {
+        const opened = await action('import', {source_id:source, sheet, straight_pipe_fitting_screen:true}, {retryWorksheet:true});
+        if (opened?.comparison_id) {
+            sheetStatus();
+            if (!opened.reused) batchCodeEditor();
+            else $('asset').scrollIntoView({block:'nearest'});
+        } else {
+            chooseWorksheet();
+            // A failed selection must not snap the dropdown back to the last open comparison.
+            $('source').value = source;
+            sheets(sheet);
+            sheetStatus(sheet + ': ' + (opened?.import_error || opened?.message || 'Could not open this worksheet.'), true);
+            if (!opened?.import_error) {
+                if (opened?.sheet_outcome === 'single_campaign') $('sheetScanOptions').open = true;
+                else if (opened?.sheet_outcome === 'no_dated_campaigns') $('sheetMappingOptions').open = true;
+            }
+            if (!wasOpen) $('sheet').scrollIntoView({block:'nearest'});
+        }
+    } finally {
+        openingWorksheet = false;
+        $('source').disabled = $('sheet').disabled = false;
+        $('openSheet').disabled = !$('sheet').value;
+    }
+}
+$('sheet').onchange = () => {
+    $('openSheet').disabled = !$('sheet').value;
+    if ($('sheet').value) void openSelectedWorksheet();
+    else sheetStatus();
+};
+$('openSheet').onclick = openSelectedWorksheet;
 $('upload').onsubmit = async event => {
     event.preventDefault();
     $('busy').hidden = false;
@@ -1321,6 +1702,8 @@ $('upload').onsubmit = async event => {
         navigate('import');
         $('source').value = data.source_id;
         sheets();
+        clearWorkbookScan();
+        sheetStatus();
         $('sheet').focus();
         message(data.message);
     } catch (error) {
@@ -1330,7 +1713,7 @@ $('upload').onsubmit = async event => {
     }
 };
 $('comparison').onchange=async()=>{cid=$('comparison').value;selected.clear();try{await load();}catch(e){message(e.message,true);}};
-$('changeCampaigns').onclick=()=>{const w=workspace();if(w)action('import',{source_id:w.comparison.current_selection[0],sheet:w.comparison.current_selection[1],previous:$('previousCampaign').value,current:$('currentCampaign').value,straight_pipe_fitting_screen:Boolean(w.comparison.straight_pipe_fitting_screen)});};$('resolveDates').onclick=()=>{const dates=Object.fromEntries([...document.querySelectorAll('[data-campaign-date]')].filter(el=>el.value).map(el=>[el.dataset.campaignDate,el.value]));if(!Object.keys(dates).length)return message('Enter an exact date for at least one inspection.',true);action('dates',{campaign_dates:dates});};
+$('changeCampaigns').onclick=()=>{const w=workspace();if(w)action('import',{source_id:w.comparison.current_selection[0],sheet:w.comparison.current_selection[1],previous:$('previousCampaign').value,current:$('currentCampaign').value,straight_pipe_fitting_screen:true});};$('resolveDates').onclick=()=>{const dates=Object.fromEntries([...document.querySelectorAll('[data-campaign-date]')].filter(el=>el.value).map(el=>[el.dataset.campaignDate,el.value]));if(!Object.keys(dates).length)return message('Enter an exact date for at least one inspection.',true);action('dates',{campaign_dates:dates});};
 $('search').oninput=table;$('sectionFilter').onchange=table;$('componentFilter').onchange=table;$('selectComponent').onclick=()=>{const type=$('componentFilter').value;if(!type)return message('Choose straight pipes or fittings first.',true);visible().filter(r=>r.current_id).forEach(r=>selected.add(r.current_id));table();};$('selectVisible').onclick=()=>{visible().filter(r=>r.current_id).forEach(r=>selected.add(r.current_id));table();};$('clearSelection').onclick=()=>{selected.clear();table();};$('selectAll').onchange=e=>{visible().filter(r=>r.current_id).forEach(r=>e.target.checked?selected.add(r.current_id):selected.delete(r.current_id));table();};
 $('locations').addEventListener('input', event => {
     if (!event.target.dataset.reading) return;
@@ -1351,9 +1734,8 @@ $('locations').addEventListener('input', event => {
     element.previewAssessment();
 
 });
-$('locations').onchange=e=>{if(e.target.dataset.identity){action('identity',{id:e.target.dataset.row,values:{[e.target.dataset.identity]:e.target.value}});return;}if(e.target.dataset.previous){if(e.target.value)action('identity',{id:e.target.dataset.previous,previous_id:e.target.value});return;}if(e.target.dataset.component){const type=e.target.value;action('identity',{id:e.target.dataset.component,values:{component:type}});return;}if(e.target.dataset.engineering){inlineEdit(e.target);return;}if(e.target.dataset.select){e.target.checked?selected.add(e.target.dataset.select):selected.delete(e.target.dataset.select);table();}else if(e.target.dataset.reading)action('correct',{id:e.target.dataset.reading,value:e.target.value});};$('locations').onclick=e=>{const save=e.target.closest('[data-save-identity]');if(save){const fields=[...save.closest('tr').querySelectorAll('[data-identity]')];action('identity',{id:save.dataset.saveIdentity,values:Object.fromEntries(fields.map(el=>[el.dataset.identity,el.value]))});return;}const code=e.target.closest('[data-code]');if(code){codeEditor(code.dataset.code);return;}const b=e.target.closest('[data-detail]');if(b)detail(b.dataset.detail);};
+$('locations').onchange=e=>{if(e.target.dataset.identity){action('identity',{id:e.target.dataset.row,values:{[e.target.dataset.identity]:e.target.value}});return;}if(e.target.dataset.previous){if(e.target.value){const reason=askForContinuity();if(reason){action('identity',{id:e.target.dataset.previous,previous_id:e.target.value,reason});return;}}table();return;}if(e.target.dataset.component){const type=e.target.value;action('identity',{id:e.target.dataset.component,values:{component:type}});return;}if(e.target.dataset.engineering){inlineEdit(e.target);return;}if(e.target.dataset.select){e.target.checked?selected.add(e.target.dataset.select):selected.delete(e.target.dataset.select);table();}else if(e.target.dataset.reading)action('correct',{id:e.target.dataset.reading,value:e.target.value});};$('locations').onclick=e=>{const save=e.target.closest('[data-save-identity]');if(save){const fields=[...save.closest('tr').querySelectorAll('[data-identity]')];action('identity',{id:save.dataset.saveIdentity,values:Object.fromEntries(fields.map(el=>[el.dataset.identity,el.value]))});return;}const code=e.target.closest('[data-code]');if(code){codeEditor(code.dataset.code);return;}const b=e.target.closest('[data-detail]');if(b)detail(b.dataset.detail);};
 $('closeDrawer').onclick=()=>$('drawer').hidden=true;document.onkeydown=e=>{if(e.key==='Escape'){if (!$('drawer').hidden) $('drawer').hidden=true;else closeRowEditor();}};
- $('tableXScroll').addEventListener('scroll',()=>syncTableScrollFrom($('tableXScroll'),$('tableScroll')));$('tableScroll').addEventListener('scroll',()=>syncTableScrollFrom($('tableScroll'),$('tableXScroll')));window.addEventListener('resize',()=>requestAnimationFrame(syncTableScroll));
 $('locations').addEventListener('focusin', event => {
     const select = event.target.closest('[data-previous-section]');
     if (!select || select.dataset.loaded) return;
@@ -1411,4 +1793,3 @@ $('showSharedInputs').onclick = () => {
     $('inputScope').focus();
     panel.scrollIntoView({block:'nearest'});
 };
-document.querySelector('.measurement-grid').addEventListener('toggle', syncTableScroll);

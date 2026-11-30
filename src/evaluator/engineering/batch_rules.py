@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from .draft import REQUIRED, REFERENCES, evaluate
 
 STATUS = 'DRAFT / NOT VALIDATED'
-VERSION = 'batch-draft-0.3.1'
+VERSION = 'batch-draft-0.3.8-service-class-scheduling'
 OUTPUTS = ('thickness_margin_mm', 'remaining_life_years', 'inspection_interval_years',
            'maximum_inspection_interval_years', 'due_date', 'mawp_MPa', 'forecast_mawp_MPa')
 PRESSURE_RULES = frozenset(k for k in REQUIRED if k.startswith(('VIII_', 'B31_')))
@@ -96,7 +96,8 @@ def outputs(current_mm, required_mm=None, adopted_rate=None, inspection_date=Non
             rule=None, design_inputs=None, allowance_mm=None, forecast_years=None,
             forecast_factor=None, selected_interval_years=None, scheduled_due_date=None,
             next_inspection_years=None, manual_interval_override=False,
-            manual_selected_interval=False, inspection_pressure=False, structural_minimum_mm=None):
+            manual_selected_interval=False, inspection_pressure=False, structural_minimum_mm=None,
+            due_year_days=None):
     """Return each independently ready value (str/null) with keyed issues/trace.
 
     required_mm must be an explicitly established governing minimum; a pressure
@@ -132,12 +133,14 @@ def outputs(current_mm, required_mm=None, adopted_rate=None, inspection_date=Non
             return interval()
         return _number(selected_interval_years, 'selected_interval_years', positive=True)
     def due():
+        if inspection_pressure and selected_interval() > interval():
+            raise ValueError('SELECTED_INTERVAL_EXCEEDS_CALCULATED_MAXIMUM')
         if scheduled_due_date not in ('', None) and not manual_interval_override:
             due_date = date.fromisoformat(str(scheduled_due_date)[:10])
             return due_date.isoformat(), {'source_scheduled_date':due_date.isoformat(),
                                           'basis':'provided schedule record'}
         years = selected_interval()
-        basis = _number(year_days, 'year_days', positive=True)
+        basis = _number(due_year_days if due_year_days is not None else year_days, 'year_days', positive=True)
         if isinstance(inspection_date, datetime):
             inspected = inspection_date.date()
         elif isinstance(inspection_date, date):

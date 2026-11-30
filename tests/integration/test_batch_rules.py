@@ -231,3 +231,18 @@ def test_fitting_qualification_uses_documented_steps_without_extrapolation():
         qualified_pressure_psi('2.9', schedule)
     with pytest.raises(ValueError, match='strictly ascending'):
         qualified_pressure_psi('10', '5,800\n8,700')
+
+
+def test_row7_schedule_date_basis_does_not_change_life_or_default_date_arithmetic():
+    from evaluator.engineering.batch_rules import outputs
+
+    args = dict(current_mm='10', required_mm='6', adopted_rate='0.25',
+                inspection_date='2026-11-06', year_days='365.2425',
+                interval_fraction='0.5', interval_cap_years='10', inspection_pressure=True)
+    baseline = outputs(**args)
+    workbook = outputs(**args, due_year_days='365')
+    assert workbook['remaining_life_years'] == baseline['remaining_life_years'] == '16'
+    assert workbook['inspection_interval_years'] == '8.0'
+    assert workbook['due_date'] == '2034-11-04'
+    assert workbook['trace']['due_date']['days'] == '2920'
+    assert baseline['trace']['due_date']['days'] == '2921'
