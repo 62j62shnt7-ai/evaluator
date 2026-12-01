@@ -235,8 +235,13 @@ def workbook_bytes(result):
                                 substitutions])
         screen = (row.get('fitting_progress') or {}).get('straight_pipe_screen') or {}
         if screen.get('due_date'):
+            schedule = screen.get('schedule_trace') or {}
+            fraction, cap = schedule.get('interval_fraction'), schedule.get('interval_cap_years')
+            equation = (f'MIN(screening remaining life × {fraction}, {cap} years) from current UT date'
+                        if fraction is not None and cap is not None else
+                        'MIN(screening remaining life / 2, class UT cap) from current UT date')
             trace_sheet.append([location, 'API 570 class screening', 'Draft planning date', screen['due_date'], None,
-                                screen['schedule_basis'], 'MIN(screening remaining life / 2, class UT cap) from current UT date'])
+                                screen['schedule_basis'], equation])
         for issue in row.get('issues', []):
             trace_sheet.append([location, method, 'Review item', None, None, issue])
         output_issues = (row.get('outputs') or {}).get('issues') or {}

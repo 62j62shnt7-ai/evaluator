@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from .draft import REQUIRED, REFERENCES, evaluate
 
 STATUS = 'DRAFT / NOT VALIDATED'
-VERSION = 'batch-draft-0.3.8-service-class-scheduling'
+VERSION = 'batch-draft-0.3.10-api570-schedule-guards'
 OUTPUTS = ('thickness_margin_mm', 'remaining_life_years', 'inspection_interval_years',
            'maximum_inspection_interval_years', 'due_date', 'mawp_MPa', 'forecast_mawp_MPa')
 PRESSURE_RULES = frozenset(k for k in REQUIRED if k.startswith(('VIII_', 'B31_')))

@@ -679,7 +679,12 @@ class BatchService:
             row.update(dict.fromkeys(output_keys))
             return self._withheld_row7(row, output_keys)
         is_straight_process_pipe = (p or {}).get('code_family') == 'ASME B31.3' and (p or {}).get('geometry') == 'straight_pipe'
-        if (is_straight_process_pipe and override.get('pipe_method') == 'example'
+        class4_owner_plan = (config.get('workspace_review') and is_straight_process_pipe
+                            and override.get('api570_ut_class') == '4'
+                            and p.get('code_asset_type') in {'process_piping', 'production_flowline'})
+        if class4_owner_plan and config.get('basis') == 'row7':
+            config['basis'] = 'recalculate'
+        if (is_straight_process_pipe and not class4_owner_plan and override.get('pipe_method') == 'example'
                 and (config.get('basis') == 'assigned' or
                      (config.get('workspace_review') and config.get('basis') == 'recalculate'))):
             config['basis'] = 'row7'
@@ -892,6 +897,9 @@ class BatchService:
             fraction = str(min(reviewed_fraction, Decimal('0.5'))) if reviewed_fraction is not None else '0.5'
             cap = str(min(reviewed_cap, Decimal(limit))) if reviewed_cap is not None else limit
             interval_reference = f'{API570_UT_POLICY_REFERENCE}, Class {ut_class} thickness measurements'
+        if class4_owner_plan:
+            fraction = cap = None
+            interval_reference = 'Class 4: use the owner-operator inspection plan'
         if config.get('workspace_review') and (fraction is None or cap is None):
             issues.append('INSPECTION_POLICY_REQUIRED')
         try:
@@ -904,13 +912,12 @@ class BatchService:
         if ut_class in {'1','2','3','4'} and is_straight_process_pipe:
             policy_trace['service_class'] = ut_class
         for key in ('interval_fraction', 'interval_cap_years'):
-            if key in override:
+            if key in override and not class4_owner_plan:
                 policy_trace[key + '_reference'] = source_refs.get(key) or 'Reviewed input'
         interval_field=(p or {}).get('fields',{}).get('selected_interval_years',{})
         inherited_interval_policy=(p or {}).get('interval_policy_basis')=='neighbor_formula'
-        selected_interval=(override.get('selected_interval_years') if 'selected_interval_years' in override else
-                           None)
-        manual_interval_override=override.get('selected_interval_years') is not None
+        selected_interval = None if class4_owner_plan else override.get('selected_interval_years')
+        manual_interval_override = selected_interval is not None
         manual_selected_interval=manual_interval_override
         if manual_selected_interval and selected_interval is None:
             issues.append('MANUAL_INTERVAL_OVERRIDE_INVALID')
@@ -1091,13 +1098,22 @@ class BatchService:
             cap = API570_UT_CAP_YEARS.get(ut_class)
             schedule_basis = (f'{API570_UT_POLICY_REFERENCE} · Class {ut_class} · draft screening only'
                               if cap else None)
-            if not cap:
+            fraction = None
+            class_cap = cap
+            if cap:
+                saved_fraction = _num(override.get('interval_fraction'), True)
+                saved_cap = _num(override.get('interval_cap_years'), True)
+                fraction = str(min(saved_fraction, Decimal('0.5'))) if saved_fraction is not None else '0.5'
+                cap = str(min(saved_cap, Decimal(cap))) if saved_cap is not None else cap
+                if Decimal(fraction) < Decimal('0.5') or Decimal(cap) < Decimal(class_cap):
+                    schedule_basis += ' · tighter saved interval policy applied'
+            else:
                 needed.append('Class 4: use the owner-operator inspection plan.' if ut_class == '4'
                               else 'Choose API 570 service class in Code basis')
             calculation = outputs(wall, required, rate, row['inspection_date'],
                 rule='B31_3_304_1_2', design_inputs=benchmark, allowance_mm=allowance,
                 inspection_pressure=True, structural_minimum_mm=structural,
-                interval_fraction='0.5' if cap else None, interval_cap_years=cap)
+                interval_fraction=fraction, interval_cap_years=cap)
             draft_date = calculation['due_date']
             if calculation['remaining_life_years'] == '0':
                 needed.append('At or below required screening wall: no draft planning date.')
@@ -1112,7 +1128,8 @@ class BatchService:
                 remaining_life_years=calculation['remaining_life_years'], rate_mm_year=str(rate) if rate is not None else None,
                 interval_years=calculation['inspection_interval_years'] if draft_date else None, due_date=draft_date,
                 schedule_basis=schedule_basis, inspection_class=ut_class if cap else None,
-                schedule_trace=calculation['trace']['due_date'] if draft_date else None,
+                schedule_trace=dict(calculation['trace']['due_date'], class_cap_years=class_cap,
+                                    interval_fraction=fraction, interval_cap_years=cap) if draft_date else None,
             )
             return
         minimum = _num(override.get('required_thickness_mm'), True)
