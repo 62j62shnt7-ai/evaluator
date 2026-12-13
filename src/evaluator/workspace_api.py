@@ -152,7 +152,9 @@ def action(service, name, payload):
     elif name=='dates':result={'comparison_id':workspace.campaign_dates(cid,rev,payload['campaign_dates']) if payload.get('campaign_dates') else workspace.dates(cid,rev,payload.get('previous_date',''),payload.get('current_date',''))}
     elif name=='pair':result={'comparison_id':workspace.pair_source_row(cid,rev,payload['id'],payload.get('reason'))}
     elif name=='identity':result={'comparison_id':workspace.rematch(cid,rev,payload.get('id'),payload.get('values'),payload.get('previous_id'),payload.get('reason'))}
-    elif name=='undo':service.workflow.undo(rev,'Local workspace user','Undo most recent saved action')
+    elif name=='undo':
+        service.workflow.undo(rev, 'Local workspace user', 'Undo most recent workspace edit',
+                              skip_batch_calculations=True)
     elif name=='asset_list':result={'assets':service.assets.assets()}
     elif name=='asset_create':service.assets.create_asset(payload['asset_id'],payload['label'],who=payload['who']);result={'assets':service.assets.assets()}
     elif name=='asset_input':

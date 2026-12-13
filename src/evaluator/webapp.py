@@ -43,8 +43,8 @@ def make_handler(service):
                 params = parse_qs(urlsplit(self.path).query)
                 result_id = params.get('result', [''])[0]
                 row_id = params.get('row', [''])[0]
-                batch = next((entry for entry in service.batch.results() if entry['id'] == result_id), None)
-                row = next((entry for entry in batch['rows'] if entry['id'] == row_id), None) if batch else None
+                batch = service.batch.result_by_id(result_id)
+                row = next((entry for entry in batch['rows'] if entry.get('id') == row_id), None) if batch and row_id else None
                 if row is None:
                     self._reply('Saved calculation not found', 404, 'text/plain')
                 else:

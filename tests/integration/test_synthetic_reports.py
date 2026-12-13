@@ -30,6 +30,45 @@ def open_fixture(tmp_path, name, readings, size='8"'):
     return service, workspace, opened['comparison_id']
 
 
+def test_fill_missing_keeps_saved_inputs_and_imported_dimensions(tmp_path):
+    service, workspace, cid = open_fixture(tmp_path, 'Dimensions.xlsx', [(11.8, 11.2)])
+    row = workspace.state(cid)['workspace']['rows'][0]
+    ids = [row['current_id']]
+    workspace.apply(cid, service.workflow.revision(), ids, {
+        'P_psi': '800', 'S_allow_psi': '12000', 'material_reference': 'Fixture stress basis',
+    })
+    workspace.apply(cid, service.workflow.revision(), ids, {
+        'P_psi': '900', 'S_allow_psi': '15000', 'material_reference': 'Other stress basis',
+        'structural_minimum_mm': '3',
+    }, dimension_key=['ferritic', '6', '40'], fill_missing=True)
+    row = workspace.state(cid)['workspace']['rows'][0]
+    assert (row['nps'], row['schedule'], row['nominal_thickness_mm']) == ('8', '80', '12.7')
+    saved = service.batch.settings(cid)['row_overrides'][ids[0]]
+    assert saved == {
+        'P_psi': '800', 'S_allow_psi': '12000', 'material_reference': 'Fixture stress basis',
+        'structural_minimum_mm': '3',
+    }
+
+
+def test_workspace_undo_reverses_edits_across_automatic_calculations(tmp_path):
+    from evaluator.workspace_api import action
+
+    service, workspace, cid = open_fixture(tmp_path, 'Undo.xlsx', [(11.8, 11.2)])
+    oid = workspace.state(cid)['workspace']['rows'][0]['current_id']
+
+    def request(name, **fields):
+        return action(service, name, dict(comparison_id=cid, revision=service.workflow.revision(), **fields))
+
+    for pressure in ('800', '900'):
+        request('apply', ids=[oid], values={'P_psi': pressure})
+        request('evaluate', basis='assigned')
+
+    for expected in ('800', None):
+        request('undo')
+        request('evaluate', basis='assigned')
+        assert service.batch.settings(cid).get('row_overrides', {}).get(oid, {}).get('P_psi') == expected
+
+
 def test_pipeline_tab_can_load_current_readings_by_comparison(tmp_path):
     from evaluator.pipeline_ui import page
 

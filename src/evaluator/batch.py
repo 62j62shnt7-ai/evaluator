@@ -25,7 +25,7 @@ MATERIAL_CONTEXT = {'material', 'temperature_F', 'code_family', 'code_edition', 
                     'product_form', 'material_thickness_mm', 'material_condition_reference'}
 TEMPERATURE_FACTOR_CONTEXT = {'temperature_F', 'code_family', 'code_edition'}
 NUMERIC_OVERRIDES.update({'L_inside_crown_mm','P_psi','temperature_F','S_allow_psi','SMYS_psi','D_outside_in','D_inside_in','nominal_thickness_mm'})
-TEXT_OVERRIDES={'profile_id','rule','code_edition','material','geometry','code_family','segment','schedule','nps','reviewed','reconcile_conflict','review_note','dimension_reference','component','material_reference','source_config_reference','allow_increase','product_form'}
+TEXT_OVERRIDES={'profile_id','rule','code_edition','material','geometry','code_family','segment','schedule','nps','reviewed','reconcile_conflict','review_note','dimension_reference','dimension_family','component','material_reference','source_config_reference','allow_increase','product_form'}
 TEXT_OVERRIDES.update({'code_evidence','code_owner_confirmed'})
 TEXT_OVERRIDES.update({'code_asset_type', 'gas_basic_class', 'pipe_method'})
 TEXT_OVERRIDES.update({'api570_ut_class', 'structural_class', 'structural_temperature', 'structural_applicability_reference'})

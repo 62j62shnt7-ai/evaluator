@@ -134,13 +134,16 @@ class Workflow:
         with connection(self.path) as db:
             return [dict(r) for r in db.execute('SELECT id,revision,label,actor,reason,created,undone FROM wf_actions ORDER BY revision DESC LIMIT 50')]
 
-    def undo(self, expected_revision, actor, reason):
+    def undo(self, expected_revision, actor, reason, *, skip_batch_calculations=False):
         if not actor.strip() or not reason.strip(): raise ValueError('Reviewer and reason are required')
         with _LOCK, connection(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             rev=self.revision()
             if int(expected_revision)!=rev: raise ValueError('Project changed. Refresh before undo.')
-            action=db.execute('SELECT * FROM wf_actions WHERE undone=0 ORDER BY revision DESC LIMIT 1').fetchone()
+            action=db.execute(
+                'SELECT * FROM wf_actions WHERE undone=0 AND (?=0 OR label<>?) ORDER BY revision DESC LIMIT 1',
+                (skip_batch_calculations, 'Calculate component batch evaluation'),
+            ).fetchone()
             if not action or not action['before_json']: raise ValueError('No reversible action remains. Adding or deleting a workbook creates an undo boundary.')
             snapshot=json.loads(action['before_json'])
             for table in TABLES:
@@ -155,7 +158,7 @@ class Workflow:
             db.execute('UPDATE wf_evaluations SET stale=1')
             db.execute('UPDATE wf_designs SET stale=1')
             db.execute('UPDATE wf_batches SET stale=1')
-            db.execute('UPDATE wf_actions SET undone=1 WHERE id=?',(action['id'],))
+            db.execute('UPDATE wf_actions SET undone=1 WHERE revision>=?',(action['revision'],))
             db.execute('UPDATE wf_meta SET revision=? WHERE id=1',(rev+1,))
             db.execute('INSERT INTO wf_actions(id,revision,label,before_json,actor,reason,created,undone) VALUES(?,?,?,?,?,?,?,1)',
                        (_id(),rev+1,'Undo: '+action['label'],None,actor,reason,_now()))

@@ -9,7 +9,8 @@ const rateLabel = value => {
     return num(value);
 };
 const wholePressure = value => value == null || value === '' ? '—' : Math.floor(Number(value)).toLocaleString();
-let state,cid=new URLSearchParams(location.search).get('comparison'),selected=new Set(),screen='import';
+const entryQuery = new URLSearchParams(location.search);
+let state,cid=entryQuery.get('comparison'),selected=new Set(),screen='import';
 const workspace=()=>state?.workspace;
 function codeBasisStatus(row) {
     const labels = {
@@ -62,6 +63,7 @@ async function workspaceRequest(name, payload) {
 }
 
 async function action(name, payload = {}, {retryWorksheet = false, conflictForm = null} = {}) {
+    const previousRevision = state.revision;
     $('busy').hidden = false;
     try {
         let data;
@@ -93,7 +95,7 @@ async function action(name, payload = {}, {retryWorksheet = false, conflictForm 
         }
         if (data.revision == null) await load();
         else state.revision = data.revision;
-        if (workspace() && ['apply', 'correct', 'identity', 'pair', 'dates', 'undo', 'apply_code_basis', 'prefill_sheet_materials', 'review_workbook_pipes', 'review_fittings', 'record_sleeve_assessment'].includes(name)) {
+        if (workspace() && (name !== 'apply' || data.revision !== previousRevision) && ['apply', 'correct', 'identity', 'pair', 'dates', 'undo', 'apply_code_basis', 'prefill_sheet_materials', 'review_workbook_pipes', 'review_fittings', 'record_sleeve_assessment'].includes(name)) {
             try {
                 await workspaceRequest('evaluate', {basis: 'assigned'});
             } catch (error) {
@@ -177,7 +179,21 @@ function renderCodeCoverage(w) {
         + (bases.length === 1 ? ' · ' + bases[0] : bases.length > 1 ? ' · Mixed code bases' : '');
 }
 function render(){const w=workspace();renderWorkbooks();options('previousSource',state.sources.map(s=>[s.source_id,s.file_name]),$('previousSource').value,'Same as current workbook');$('revision').textContent='Revision '+state.revision;const active=w?.comparison.current_selection;options('source',state.sources.map(s=>[s.source_id,s.file_name]),active?.[0]||$('source').value);sheets(active?.[1] || $('sheet').value);options('comparison',state.comparisons.map(c=>[c.id,c.asset+' · '+c.sheet]),cid);dimensions();if(!w){$('screen-import').hidden=false;$('screen-workspace').hidden=true;return;}$('screen-import').hidden=true;$('screen-workspace').hidden=false;$('reviewWorkbookPipes').hidden=Boolean(w.comparison.selected_ut_only);$('reviewSleeveTees').hidden=!w.rows.some(row=>row.geometry==='sleeve_tee');$('asset').textContent=w.comparison.asset;const sourceName = id => state.sources.find(s=>s.source_id===id)?.file_name || 'Workbook';$('scope').textContent=w.comparison.cross_sheet ? [w.comparison.baseline,w.comparison.current_selection].map(([id,sheet,campaign])=>[sourceName(id),sheet,campaign].join(' · ')).join(' → ') : w.comparison.current_selection[1];$('inspectionSettings').hidden=Boolean(w.comparison.cross_sheet);const campaigns=w.campaigns.map(c=>[c.campaign,(c.label||c.campaign)+' · '+c.count+' readings']);options('previousCampaign',campaigns,w.comparison.baseline[2]);options('currentCampaign',campaigns,w.comparison.current_selection[2]);$('campaignDateFields').innerHTML=w.campaigns.filter(c=>!c.campaign.startsWith('auto:')).map(c=>`<label>${esc(c.campaign)} exact date<input type="date" data-campaign-date="${esc(c.campaign)}"></label>`).join('');options('sectionFilter',[...new Set(w.rows.map(r=>r.segment))].map(v=>[v,v]),$('sectionFilter').value,'All sections');renderReadingCoverage(w);renderCodeCoverage(w);table();results();}
-function visible(){const q=$('search').value.toLowerCase(),component=$('componentFilter').value;return (workspace()?.rows||[]).filter(r=>{const type=r.geometry||'unknown';const fits=!component||(component==='straight_pipe'?type==='straight_pipe':['elbow','tee','reducer','branch','fitting','sleeve_tee'].includes(type));return fits&&(!$('sectionFilter').value||r.segment===$('sectionFilter').value)&&[r.location,r.segment,r.material].join(' ').toLowerCase().includes(q);});}
+function visible() {
+    const query = $('search').value.toLowerCase();
+    const section = $('sectionFilter').value;
+    const component = $('componentFilter').value;
+    const review = $('reviewFilter').value;
+    const fittings = ['elbow', 'tee', 'reducer', 'branch', 'fitting', 'sleeve_tee'];
+    return (workspace()?.rows || []).filter(row => {
+        if (section && row.segment !== section) return false;
+        if (component === 'straight_pipe' && row.geometry !== component) return false;
+        if (component === 'fittings' && !fittings.includes(row.geometry)) return false;
+        if (review === 'missing' && (!row.current_id || !readiness(row).missing.length)) return false;
+        if (review === 'history' && (!row.current_id || row.history_confirmed)) return false;
+        return [row.location, row.segment, row.material].join(' ').toLowerCase().includes(query);
+    });
+}
 function edit(r,key,value){return `<input class="engineering-input" type="number" min="0" step="any" data-engineering="${key}" data-row="${esc(r.current_id)}" value="${esc(value??'')}" aria-label="${key} for ${esc(r.location)}">`;}
 function rowSelect(r,key,value,items){return `<select data-engineering="${key}" data-row="${esc(r.current_id)}" aria-label="${key} for ${esc(r.location)}">${[...new Set([value||'',...items])].map(v=>`<option value="${esc(v)}" ${String(v)===String(value??'')?'selected':''}>${esc(v||'Choose…')}</option>`).join('')}</select>`;}
 function liveAssessment(panel, row, draft) {
@@ -483,7 +499,7 @@ function reviewPipeLocation(row) {
             });
             if (saved) {
                 $('drawer').hidden = true;
-                await action('evaluate', {basis:'assigned'});
+                navigate('calculations');
             }
         };
     }
@@ -717,7 +733,7 @@ $('reviewWorkbookPipes').onclick = () => {
         const saved = await action('review_workbook_pipes', {ids, confirmed:form.has('confirmed')});
         if (saved) {
             $('drawer').hidden = true;
-            await action('evaluate', {basis:'assigned'});
+            navigate('calculations');
         }
     };
 };
@@ -926,7 +942,7 @@ function fittingRatingEditor(rows) {
         const saved = await action('review_fittings', {entries, confirmed:form.elements.confirmed.checked});
         if (saved) {
             $('drawer').hidden = true;
-            await action('evaluate', {basis:'assigned'});
+            navigate('calculations');
         }
     };
 }
@@ -1167,13 +1183,22 @@ function askForContinuity() {
 }
 function previousLabel(c){return `${c.identity.joint} / ${c.identity.band} / NPS ${c.identity.size||'?'} · ${c.date} · ${c.value} mm · ${c.cell}`;}
 function previousInput(r){const c=(workspace()?.previous_choices_by_section?.[r.previous_section]||[]).find(x=>x.id===r.previous_id);return `<select data-previous="${esc(r.current_id)}" data-previous-section="${esc(r.previous_section||'')}" aria-label="Previous reading for ${esc(r.location)}">${r.previous_id?`<option value="${esc(r.previous_id)}" selected>${esc(previousLabel(c||{identity:{joint:'',band:''},date:'',value:'',cell:''}))}</option>`:'<option value="">Choose previous UT…</option>'}</select>`;}
+function pipeFamily(row) {
+    const saved = row.input_trace?.overrides || {};
+    if (saved.dimension_family) return saved.dimension_family;
+    const matches = state.dimensions.filter(d => !d.issues && d.nps === row.nps && d.schedule === row.schedule);
+    if (matches.length === 1) return matches[0].family;
+    return matches.find(d => saved.dimension_reference?.includes(`PDF page ${d.pdf_page};`))?.family || 'ferritic';
+}
+
 function rowHtml(r, resultRow = r){
 // The grid shows current screening inputs, not an older saved fitting snapshot.
 const fitting = r.routing?.status === 'STRAIGHT_PIPE_SCREENING_ONLY' ? r.fitting_progress : resultRow.fitting_progress;
 const screen = fitting?.straight_pipe_screen?.assessment ? fitting.straight_pipe_screen : null;
+const family = pipeFamily(r);
 const c=r.row7||{},fields=r.profile?.fields||{},i=r.input_trace?.inputs||{
 pd_psi:fields.P_psi?.value,od_in:fields.D_outside_in?.value,nominal_mm:fields.nominal_thickness_mm?.value,
-structural_mm:r.input_trace?.overrides?.structural_minimum_mm ?? r.profile?.fields?.structural_minimum_mm?.value,selected_cr:r.input_trace?.overrides?.adopted_rate_mm_year},dims=state.dimensions.filter(d=>d.family==='ferritic'&&!d.issues.length),result=c.result?`DRAFT / NOT VALIDATED · ${c.result}`:screen?.assessment ? 'Draft straight-pipe screening' : resultRow.mawp_MPa != null || resultRow.forecast_mawp_MPa != null ? 'Draft pressure available' : r.reviewed ? 'Inputs needed' : 'Review inputs',resultClass='review';
+structural_mm:r.input_trace?.overrides?.structural_minimum_mm ?? r.profile?.fields?.structural_minimum_mm?.value,selected_cr:r.input_trace?.overrides?.adopted_rate_mm_year},dims=state.dimensions.filter(d=>d.family === family && !d.issues.length),result=c.result?`DRAFT / NOT VALIDATED · ${c.result}`:screen?.assessment ? 'Draft straight-pipe screening' : resultRow.mawp_MPa != null || resultRow.forecast_mawp_MPa != null ? 'Draft pressure available' : r.reviewed ? 'Inputs needed' : 'Review inputs',resultClass='review';
 const forecast = resultRow.forecast_mawp_MPa == null ? null : Number(resultRow.forecast_mawp_MPa) / 0.006894757293;
 const currentPressure = screen?.pressure_psi ?? fitting?.bend_pressure_psi ?? fitting?.qualified_current_pressure_psi ??
     (resultRow.outputs?.trace?.mawp_MPa?.horizon_basis === 'current_measurement' && resultRow.mawp_MPa != null
@@ -1576,11 +1601,16 @@ async function showCalculations() {
         };
         table.tHead.innerHTML = '<tr>' + snapshot.columns.map(column =>
             `<th scope="col">${esc(column.label)}</th>`).join('') + '</tr>';
-        table.tBodies[0].innerHTML = snapshot.rows.map(row => '<tr>' + row.map((value, index) => {
+        table.tBodies[0].innerHTML = snapshot.rows.map((row, rowIndex) => '<tr>' + row.map((value, index) => {
             const column = snapshot.columns[index];
             const content = format(value, column.format);
-            return index === 0 ? `<th scope="row">${content}</th>` :
-                `<td class="${column.format ? 'calculation-number' : ''}">${content}</td>`;
+            if (index === 0) {
+                const id = snapshot.row_ids[rowIndex];
+                const trace = new URLSearchParams({result: result.id, row: id});
+                const location = id ? `<a href="/workspace/calculation?${esc(trace)}">${content}</a>` : content;
+                return `<th scope="row">${location}</th>`;
+            }
+            return `<td class="${column.format ? 'calculation-number' : ''}">${content}</td>`;
         }).join('') + '</tr>').join('');
         status.textContent = `${snapshot.rows.length} locations · Draft / not validated`;
         download.href = '/workspace/results.xlsx?' + query;
@@ -1714,7 +1744,7 @@ $('upload').onsubmit = async event => {
 };
 $('comparison').onchange=async()=>{cid=$('comparison').value;selected.clear();try{await load();}catch(e){message(e.message,true);}};
 $('changeCampaigns').onclick=()=>{const w=workspace();if(w)action('import',{source_id:w.comparison.current_selection[0],sheet:w.comparison.current_selection[1],previous:$('previousCampaign').value,current:$('currentCampaign').value,straight_pipe_fitting_screen:true});};$('resolveDates').onclick=()=>{const dates=Object.fromEntries([...document.querySelectorAll('[data-campaign-date]')].filter(el=>el.value).map(el=>[el.dataset.campaignDate,el.value]));if(!Object.keys(dates).length)return message('Enter an exact date for at least one inspection.',true);action('dates',{campaign_dates:dates});};
-$('search').oninput=table;$('sectionFilter').onchange=table;$('componentFilter').onchange=table;$('selectComponent').onclick=()=>{const type=$('componentFilter').value;if(!type)return message('Choose straight pipes or fittings first.',true);visible().filter(r=>r.current_id).forEach(r=>selected.add(r.current_id));table();};$('selectVisible').onclick=()=>{visible().filter(r=>r.current_id).forEach(r=>selected.add(r.current_id));table();};$('clearSelection').onclick=()=>{selected.clear();table();};$('selectAll').onchange=e=>{visible().filter(r=>r.current_id).forEach(r=>e.target.checked?selected.add(r.current_id):selected.delete(r.current_id));table();};
+$('search').oninput=table;$('reviewFilter').onchange=table;$('sectionFilter').onchange=table;$('componentFilter').onchange=table;$('selectComponent').onclick=()=>{const type=$('componentFilter').value;if(!type)return message('Choose straight pipes or fittings first.',true);visible().filter(r=>r.current_id).forEach(r=>selected.add(r.current_id));table();};$('selectVisible').onclick=()=>{visible().filter(r=>r.current_id).forEach(r=>selected.add(r.current_id));table();};$('clearSelection').onclick=()=>{selected.clear();table();};$('selectAll').onchange=e=>{visible().filter(r=>r.current_id).forEach(r=>e.target.checked?selected.add(r.current_id):selected.delete(r.current_id));table();};
 $('locations').addEventListener('input', event => {
     if (!event.target.dataset.reading) return;
     const element = event.target.closest('tr');
@@ -1747,7 +1777,10 @@ $('locations').addEventListener('focusin', event => {
 $('pipeFamily').onchange=()=>{$('nps').value='';$('schedule').value='';dimensions();};$('nps').onchange=()=>{$('schedule').value='';dimensions();};$('schedule').onchange=()=>{dimensions();const d=dimension();if(d&&!d.issues.length){$('batchForm').elements.D_outside_in.value=d.od_in;$('batchForm').elements.nominal_thickness_mm.value=d.nominal_mm;}};
 for(const key of ['D_outside_in','nominal_thickness_mm'])$('batchForm').elements.namedItem(key).oninput=()=>{$('nps').value='';$('schedule').value='';dimensions();};
 $('batchForm').onsubmit=e=>{e.preventDefault();if(!requireSelected())return;const payload={ids:[...selected],values:values(),fill_missing:$('fillMissing').checked},d=dimension();if(d)payload.dimension_key=[d.family,d.nps,d.schedule];else if(payload.values.D_outside_in||payload.values.nominal_thickness_mm)Object.assign(payload.values,{nps:'Custom',schedule:'Custom'});action('apply',payload);};$('resetSelected').onclick=()=>{if(requireSelected())action('apply',{ids:[...selected],clear:true});};$('evaluate').onclick=()=>action('evaluate',{basis:'assigned'});$('undo').onclick=()=>action('undo');
-load().then(()=>navigate(workspace()?'workspace':'import')).catch(e=>message(e.message,true));
+load().then(() => {
+    const initialScreen = entryQuery.get('view') === 'results' ? 'calculations' : 'workspace';
+    navigate(workspace() ? initialScreen : 'import');
+}).catch(error => message(error.message, true));
 
 let pendingCleanup=null;
 function renderWorkbooks(){
@@ -1770,14 +1803,15 @@ async function inlineEdit(el){
  const key=el.dataset.engineering,row=workspace().rows.find(r=>r.current_id===el.dataset.row),value=el.value;
  if(!row||value==='')return message('Enter a value; use Reset selected inputs to restore defaults.',true);
  const payload={ids:[row.current_id],values:{[key]:value}};
+ const family = pipeFamily(row);
  if(key==='nps'){
-  const d=state.dimensions.find(d=>d.family==='ferritic'&&d.nps===value&&!d.issues.length);
+  const d=state.dimensions.find(d=>d.family===family&&d.nps===value&&!d.issues.length);
   if(!d)return message('Choose a supported pipe size.',true);
   const compatible=state.dimensions.find(option=>option.family===d.family&&option.nps===value&&option.schedule===row.schedule&&!option.issues.length);
   if(compatible)payload.dimension_key=[compatible.family,compatible.nps,compatible.schedule];
-  else Object.assign(payload.values,{D_outside_in:d.od_in,schedule:'Unspecified'});
+  else Object.assign(payload.values,{D_outside_in:d.od_in,schedule:'Unspecified',dimension_family:d.family});
  }else if(key==='schedule'){
-  const d=state.dimensions.find(d=>d.family==='ferritic'&&d.nps===row.nps&&d.schedule===value&&!d.issues.length);
+  const d=state.dimensions.find(d=>d.family===family&&d.nps===row.nps&&d.schedule===value&&!d.issues.length);
   if(!d)return message('Choose a supported schedule for this NPS.',true);
   payload.dimension_key=[d.family,d.nps,d.schedule];
  }else if(['D_outside_in','nominal_thickness_mm'].includes(key))Object.assign(payload.values,{schedule:'Custom'});

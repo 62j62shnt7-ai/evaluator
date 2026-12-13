@@ -120,6 +120,7 @@ def review_rows(result):
     formats = [number_format(label) for label in columns]
     return {
         'columns': [{'label': label, 'format': fmt} for label, fmt in zip(columns, formats)],
+        'row_ids': [row.get('id') for row in result['rows'] if row.get('current_id')],
         'rows': [[table_value(record.get(label), fmt) for label, fmt in zip(columns, formats)]
                  for record in records],
     }

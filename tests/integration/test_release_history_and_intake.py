@@ -261,6 +261,10 @@ def test_three_inputs_autofill_reference_values_and_keep_real_fitting_identity(t
     output = review_rows(report)
     headers = [c['label'] for c in output['columns']]
     row = next(row for row in output['rows'] if row[headers.index('Component geometry')] == 'elbow')
+    assert output['row_ids'][output['rows'].index(row)] == r['id']
+    from evaluator.calculation_trace_ui import page
+    trace = page(report, r)
+    assert 'Draft straight-pipe screening' in trace and 'Entered screening override' in trace
     assert row[headers.index('Forecast MAWP (psi)')] is None
     assert row[headers.index('Screening draft current pressure psi')]
     assert row[headers.index('Next inspection')] is None

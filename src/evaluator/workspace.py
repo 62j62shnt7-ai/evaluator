@@ -8,7 +8,7 @@ import json
 import re
 import uuid
 
-from evaluator.batch import PROFILE_FIELDS, PROFILE_TEXT, NUMERIC_OVERRIDES, TEXT_OVERRIDES, _value
+from evaluator.batch import PROFILE_FIELDS, PROFILE_TEXT, NUMERIC_OVERRIDES, TEXT_OVERRIDES, _num, _value
 from evaluator.engineering.references import AMBIENT_TEMPERATURE_BASIS, AMBIENT_TEMPERATURE_F, dimensions, dimension, material_stresses, material_token
 from evaluator.quick_workflow import import_single_dated_sheet, match_single_sheet, single_sheet_campaigns, local_actor
 from evaluator.storage.database import connection
@@ -617,7 +617,7 @@ class Workspace:
                 values['qualification_location_key'] = row['qualification_location_key']
             if dimension_key:
                 d=dimension(*dimension_key)
-                values.update(nps=d['nps'],schedule=d['schedule'],D_outside_in=d['od_in'],nominal_thickness_mm=d['nominal_mm'],dimension_reference=f"{d['reference']}; PDF page {d['pdf_page']}; SHA256 {d['source_sha256']}")
+                values.update(nps=d['nps'],schedule=d['schedule'],D_outside_in=d['od_in'],nominal_thickness_mm=d['nominal_mm'],dimension_family=d['family'],dimension_reference=f"{d['reference']}; PDF page {d['pdf_page']}; SHA256 {d['source_sha256']}")
             if clear:
                 preview=self.service.batch.preview(cid,sheet)
                 valid={r['current_id'] for r in preview['rows'] if r['current_id']}
@@ -648,28 +648,44 @@ class Workspace:
                         row = current[oid]
                         trace = row.get('input_trace', {})
                         inputs = trace.get('inputs', {})
+                        overrides = trace.get('overrides', {})
                         profile = row['profile'] or {}
+                        ut_dimensions = row.get('ut_dimensions', {})
 
                         def current_value(key):
-                            if key in {'S_allow_psi', 'SMYS_psi'}:
-                                resolved = _value(profile, key)
-                                if resolved in (None, '') and key == 'SMYS_psi':
-                                    return trace.get('design_inputs', {}).get('SMYS_MPa')
-                                return resolved
-                            if key in aliases:
-                                return inputs.get(aliases[key])
-                            return row.get(key, trace.get('overrides', {}).get(key, _value(profile, key)))
+                            for candidate in (overrides.get(key), row.get(key), inputs.get(aliases.get(key)),
+                                              _value(profile, key), ut_dimensions.get(key, {}).get('value')):
+                                if candidate not in (None, '', 'unknown'):
+                                    return candidate
+                            if key == 'SMYS_psi':
+                                return trace.get('design_inputs', {}).get('SMYS_MPa')
 
                         missing = {key: value for key, value in values.items()
                                    if current_value(key) in (None, '', 'unknown')}
+                        if dimension_key:
+                            size_fields = ('nps', 'schedule', 'D_outside_in', 'nominal_thickness_mm')
+                            dimension_fields = (*size_fields, 'dimension_family', 'dimension_reference')
+                            existing = {key: current_value(key) for key in (*size_fields, 'dimension_family')}
+                            incompatible = any(
+                                value is not None and (
+                                    _num(value) != _num(values[key])
+                                    if key in ('D_outside_in', 'nominal_thickness_mm')
+                                    else str(value).strip().casefold() != values[key].casefold()
+                                ) for key, value in existing.items()
+                            )
+                            if incompatible or not any(key in missing for key in size_fields):
+                                for key in dimension_fields:
+                                    missing.pop(key, None)
                         if manual_property:
+                            if values.get('material') and 'material' not in missing and (
+                                material_token(values['material']) != material_token(current_value('material') or '')
+                            ):
+                                missing.pop('S_allow_psi', None)
+                                missing.pop('SMYS_psi', None)
                             if {'S_allow_psi', 'SMYS_psi'} & missing.keys():
                                 missing['material_reference'] = values['material_reference']
                             else:
                                 missing.pop('material_reference', None)
-                        if dimension_key:
-                            missing.update({key: values[key] for key in
-                                            ('nps', 'schedule', 'D_outside_in', 'nominal_thickness_mm', 'dimension_reference')})
                         if missing:per_row[oid]=missing
                     if per_row:self.service.batch.apply_overrides(cid,revision,[],[],{},sheet,per_row_values=per_row)
                 else:self.service.batch.apply_overrides(cid,revision,[],ids,values,sheet)

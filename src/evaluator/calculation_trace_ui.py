@@ -94,7 +94,19 @@ def page(batch, row):
         body.append('<p>Simplified pipe method with E = 1, W = 1 and Y = 0.4.</p>')
         body.append(f'<p><code>{E(i["pd_psi"])} × {E(i["od_in"])} × 25.4 ÷ '
                     f'(2 × {E(pipe["s_psi"])} + 0.8 × {E(i["pd_psi"])}) = {E(pipe["pressure_mm"])} mm</code></p>')
-    if not checks and not pipe:
+    progress = row.get('fitting_progress') or {}
+    screen = progress.get('straight_pipe_screen') or {}
+    if screen.get('assessment'):
+        body.append('<h3>Draft straight-pipe screening</h3>')
+        body.append(_table(('Saved screening value', 'Value', 'Basis'), [
+            ('Pressure wall (mm)', screen.get('pressure_wall_mm'), None),
+            ('Required wall (mm)', screen.get('required_wall_mm'), None),
+            ('Current screening pressure (psi)', screen.get('pressure_psi'), None),
+            ('Quality factor E', screen.get('quality_factor'), screen.get('quality_factor_basis')),
+            ('Corrosion rate (mm/year)', screen.get('rate_mm_year'), screen.get('rate_basis')),
+            ('Draft planning date', screen.get('due_date'), screen.get('schedule_basis')),
+        ]))
+    elif not checks and not pipe:
         body.append('<p>This record has no saved individual pressure equation checks.</p>')
     body.append('</section><section><h2>From wall loss to the saved result</h2>')
     if row.get('apparent_rate_mm_year') is not None:
@@ -151,7 +163,9 @@ def page(batch, row):
     saved = dict(row, forecast_mawp_psi=pressure_psi(row.get('forecast_mawp_MPa')))
     body.append(_table(('Saved output','Value'), [(label, saved[key] if saved.get(key) is not None else 'Withheld')
                                                 for label, key in output_labels]))
-    if row.get('issues'):
-        body.append('<h3>Review items</h3><ul>' + ''.join(f'<li>{E(issue)}</li>' for issue in row['issues']) + '</ul>')
+    issues = dict.fromkeys([*row.get('issues', []), *progress.get('screening_missing', []),
+                           *progress.get('missing', [])])
+    if issues:
+        body.append('<h3>Review items</h3><ul>' + ''.join(f'<li>{E(issue)}</li>' for issue in issues) + '</ul>')
     return shell('How was this calculated?', ''.join(body) + '</section>', workspace_url=href)
 

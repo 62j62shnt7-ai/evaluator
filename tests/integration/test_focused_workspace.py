@@ -25,7 +25,8 @@ def test_active_workspace_only_exposes_current_workflow():
     assert 'name="geometry"' in html
     assert 'id="componentFilter"' in html and 'id="selectComponent"' in html
     script = (ROOT / 'workspace.js').read_text()
-    assert 'componentFilter' in script and "component==='straight_pipe'" in script
+    assert 'componentFilter' in script and "component === 'straight_pipe'" in script
+    assert 'id="reviewFilter"' in html and 'readiness(row).missing.length' in script
     assert 'function materialGrades(rows)' in script
     assert 'id="materialCustom"' not in html
 
@@ -65,6 +66,7 @@ def test_retired_routes_and_saved_calculation_exports():
         assert response.status == 200
         snapshot = json.loads(response.read())
         assert len(snapshot['rows']) == 1
+        assert snapshot['row_ids'] == [None]
         client.request('GET', '/workspace/results.xlsx?result=saved')
         response = client.getresponse()
         assert response.status == 200
